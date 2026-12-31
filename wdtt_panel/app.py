@@ -65,8 +65,10 @@ class Panel:
         self.mode = self.config.get("mode", "legacy")
         if self.mode not in ("legacy", "attached"):
             raise RuntimeError("Unknown panel deployment mode")
-        if "attached_admin" in self.config and self.mode != "attached":
-            raise RuntimeError("attached_admin requires explicit attached deployment mode")
+        if self.mode != "attached":
+            for section in ("attached_admin", "managed_controller"):
+                if section in self.config:
+                    raise RuntimeError(f"{section} requires explicit attached deployment mode")
         self.attached = (
             AttachedAdmin(self.config.get("attached_admin"), self.config["session_secret"],
                           telemetry_config=self.config.get("telemetry"))
@@ -80,7 +82,17 @@ class Panel:
 
     @staticmethod
     def load_config() -> dict[str, Any]:
-        data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        def unique_object(pairs):
+            data = {}
+            for key, value in pairs:
+                if key in data:
+                    raise RuntimeError("Duplicate key in panel configuration")
+                data[key] = value
+            return data
+
+        data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+        if not isinstance(data, dict):
+            raise RuntimeError("Panel configuration must be a JSON object")
         required = {"username", "password_hash", "session_secret", "base_path", "public_host"}
         missing = required - data.keys()
         if missing:

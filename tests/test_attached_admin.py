@@ -534,6 +534,78 @@ class AttachedTests(unittest.TestCase):
         self.assertEqual(status["status"], 404)
         self.assertEqual(self.native.state["requests"], [])
 
+    def assert_config_rejected_before_wsgi(self, raw, message):
+        self.config.write_text(raw, encoding="utf-8")
+        with mock.patch.object(app.Panel, "init_state") as init_state, \
+                mock.patch.object(app.Panel, "admin", return_value={"ok": True, "result": {}}) as helper:
+            with self.assertRaisesRegex(RuntimeError, message):
+                # On the vulnerable version startup succeeds and this real
+                # authenticated WSGI request reaches the legacy root helper.
+                self.panel = app.Panel()
+                self.request("cascade/save", "POST", {})
+            init_state.assert_not_called()
+            helper.assert_not_called()
+        self.assertEqual(self.native.state["requests"], [])
+
+    def managed_without_attached_config(self):
+        config = json.loads(self.config.read_text(encoding="utf-8"))
+        config.pop("mode")
+        config.pop("attached_admin")
+        config["managed_controller"] = {"enabled": True}
+        return config
+
+    def test_managed_controller_without_mode_rejected_before_wsgi(self):
+        config = self.managed_without_attached_config()
+        self.assert_config_rejected_before_wsgi(json.dumps(config), "managed_controller requires explicit attached")
+
+    def test_managed_controller_legacy_mode_rejected_before_wsgi(self):
+        config = self.managed_without_attached_config()
+        config["mode"] = "legacy"
+        for managed in ({"enabled": True}, {"enabled": False}, None):
+            with self.subTest(managed=managed):
+                config["managed_controller"] = managed
+                self.assert_config_rejected_before_wsgi(json.dumps(config), "managed_controller requires explicit attached")
+
+    def test_duplicate_deployment_mode_rejected_before_wsgi(self):
+        config = self.managed_without_attached_config()
+        raw = json.dumps(config)[:-1] + ', "mode": "attached", "mode": "legacy"}'
+        self.assert_config_rejected_before_wsgi(raw, "Duplicate key in panel configuration")
+
+    def test_duplicate_nested_config_key_rejected_before_wsgi(self):
+        raw = self.config.read_text(encoding="utf-8")[:-1] + ', "managed_controller": {"enabled": true, "enabled": false}}'
+        self.assert_config_rejected_before_wsgi(raw, "Duplicate key in panel configuration")
+
+    def test_managed_attached_without_valid_native_config_rejected_before_wsgi(self):
+        config = self.managed_without_attached_config()
+        config["mode"] = "attached"
+        for attached in (None, {}, {"url": "http://127.0.0.1"}):
+            with self.subTest(attached=attached):
+                if attached is not None:
+                    config["attached_admin"] = attached
+                self.assert_config_rejected_before_wsgi(json.dumps(config), "Invalid attached-admin configuration")
+
+    def test_managed_attached_blocks_legacy_while_plain_standalone_keeps_it(self):
+        config = json.loads(self.config.read_text(encoding="utf-8"))
+        config["managed_controller"] = {"enabled": True}
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+        self.panel = app.Panel()
+        self.assertEqual(self.result("/private/api/v1/info", auth="none")["mode"], "attached")
+        with mock.patch.object(app.Panel, "admin", return_value={"ok": True, "result": {}}) as helper:
+            for prefix, auth in (("/private/api/", "cookie"), ("/private/api/v1/", "bearer")):
+                status, body = self.request(prefix + "cascade/save", "POST", {}, auth=auth)
+                self.assertEqual(status["status"], 409)
+                self.assertEqual(body["code"], "unsupported_attached")
+            helper.assert_not_called()
+            for section in ("mode", "attached_admin", "managed_controller"):
+                config.pop(section)
+            self.config.write_text(json.dumps(config), encoding="utf-8")
+            self.panel = app.Panel()
+            status, body = self.request("cascade/save", "POST", {})
+            self.assertEqual(status["status"], 200)
+            self.assertTrue(body["ok"])
+            helper.assert_called_once_with("cascade.save", {})
+        self.assertEqual(self.native.state["requests"], [])
+
     def test_attached_routes_are_opt_in(self):
         config = json.loads(self.config.read_text(encoding="utf-8"))
         config.pop("mode")
