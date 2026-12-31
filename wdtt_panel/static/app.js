@@ -1864,7 +1864,7 @@
         });
     }
     function remainingCapacity() {
-      return loaded && count(passwordLimit) ? Math.min(10,Math.max(0,passwordLimit-users.length)) : 0;
+      return loaded && count(passwordLimit) ? Math.max(0,Math.min(10,passwordLimit)-users.length) : 0;
     }
     function bulkControls(matches = visibleUsers()) {
       if (!directory()) selected.clear();
@@ -1972,10 +1972,13 @@
             overview.admin_api_reachable === false ? "API недоступен" : "Нет данных");
           return;
         }
-        const rights = overview.deployment?.capabilities || config.capabilities || config;
-        const result = rights.users?.list === true ? await attachedRequest("users") : null;
+        const rights = overview.deployment?.capabilities;
+        if (overview.deployment?.mode !== "attached" || !rights || typeof rights !== "object" || Array.isArray(rights) ||
+            !rights.users || typeof rights.users !== "object" || Array.isArray(rights.users)) throw new Error("Unconfirmed capabilities");
+        const result = rights.users.list === true ? await attachedRequest("users") : null;
         if (result && (result.mode !== "attached" || !Array.isArray(result.users) ||
-            result.users.some(user => typeof user.id !== "string" || !/^[0-9a-f]{64}$/.test(user.id) || (user.label != null && typeof user.label !== "string")))) throw new Error();
+            result.users.some(user => !user || !opaqueId(user.id) || (user.label != null && typeof user.label !== "string")) ||
+            new Set(result.users.map(user=>user.id)).size !== result.users.length)) throw new Error();
         paused = false;
         capabilities = rights;
         users = result?.users || [];
@@ -1989,7 +1992,7 @@
         $("#q-devices").textContent = count(overview.devices) ? overview.devices : "—";
         $("#q-active").textContent = count(overview.active_devices) ? `Активных устройств · ${overview.active_devices}` : "Активность неизвестна";
         $("#q-sync").textContent = `Обновлено в ${new Date().toLocaleTimeString("ru-RU")} · каждые 30 с`;
-        $("#q-create").hidden = !can("create");
+        $("#q-create").hidden = !can("create") || remainingCapacity() < 1;
         $("#q-error").hidden = true;
         chart();
         list();
@@ -2066,15 +2069,42 @@
       }
     }
 
+    // A successful HTTP envelope alone is not evidence that the intended mutation committed.
+    function verifyReceipt(action, payload, receipt, knownIds) {
+      if (!receipt || !opaqueId(receipt.id)) throw new Error("Unconfirmed mutation receipt");
+      if (action === "create") {
+        if (knownIds.has(receipt.id) || (payload.label && receipt.label !== payload.label) ||
+            ("max_devices" in payload && receipt.max_devices !== payload.max_devices) || receipt.is_deactivated !== false) {
+          throw new Error("Unconfirmed create receipt");
+        }
+        knownIds.add(receipt.id);
+        return;
+      }
+      if (!opaqueId(payload.id) || receipt.id !== payload.id) throw new Error("Unconfirmed target receipt");
+      if (action === "delete") {
+        if (receipt.deleted !== true) throw new Error("Unconfirmed delete receipt");
+        knownIds.delete(receipt.id);
+      } else if (action === "activate" || action === "deactivate") {
+        if (receipt.is_deactivated !== (action === "deactivate")) throw new Error("Unconfirmed access state");
+      } else if (action === "unbind-device") {
+        if (!opaqueId(payload.device_id) || !Array.isArray(receipt.device_ids) ||
+            !receipt.device_ids.every(opaqueId) || new Set(receipt.device_ids).size !== receipt.device_ids.length ||
+            receipt.device_ids.includes(payload.device_id)) throw new Error("Unconfirmed device unbind");
+      } else if (action === "update") {
+        if (("label" in payload && receipt.label !== payload.label) ||
+            ("max_devices" in payload && receipt.max_devices !== payload.max_devices)) throw new Error("Unconfirmed update receipt");
+      } else throw new Error("Unsupported mutation");
+    }
     async function submit(action, payload) {
-      if (paused || saving) return;
+      if (paused || saving || (action === "create" && remainingCapacity() < 1)) return;
       saving = true;
       const current = generation;
       const buttons = [...content.querySelectorAll("button")];
       buttons.forEach(button => button.disabled = true);
       message.textContent = "Сохраняем…";
       try {
-        await attachedRequest("users/" + action, payload);
+        const receipt = await attachedRequest("users/" + action, payload);
+        verifyReceipt(action,payload,receipt,new Set(users.map(user=>user.id)));
         if (generation === current) {
           close();
           toast("Изменения сохранены");
@@ -2083,9 +2113,10 @@
         await refresh();
       } catch (error) {
         saving = false;
-        if (error.status === 400 || error.status === 409) {
+        if (error.status === 400 && error.code === "invalid_input") {
+          // Only validation rejected locally is known not to reach the native server.
           if (generation !== current) return;
-          message.textContent = error.status === 400 ? "Проверьте значения полей." : "Конфликт данных или достигнут лимит паролей.";
+          message.textContent = "Проверьте значения полей.";
           buttons.forEach(button => button.disabled = false);
           return;
         }
@@ -2099,6 +2130,7 @@
 
     function edit(user) {
       if (paused || saving || $("#q-refresh").disabled) return;
+      if (!user && remainingCapacity() < 1) return;
       const editable = user ? can("update") : can("create");
       open(user ? label(user) : "Новый пользователь", editable ? `
         <form autocomplete="off">
@@ -2158,7 +2190,10 @@
 
     const bulkTitles = {activate:"Включить доступ",deactivate:"Отключить доступ",unbind_device:"Отвязать устройства",delete:"Удалить пользователей"};
     async function runBatch(plan) {
-      if (paused || saving || !loaded || $("#q-refresh").disabled || !plan.length || plan.length > 100) return;
+      if (paused || saving || !loaded || $("#q-refresh").disabled || !plan.length || plan.length > 100 ||
+          new Set(plan.map(op=>JSON.stringify([op.action,op.payload]))).size !== plan.length) return;
+      const knownIds = new Set(users.map(user=>user.id));
+      if (knownIds.size !== users.length) return;
       saving = true;
       const current = generation, progress = $("#q-bulk-result");
       const buttons = [...content.querySelectorAll("button")];
@@ -2170,7 +2205,8 @@
       try {
         for (const operation of plan) {
           update(`Выполняется ${done+1} из ${plan.length}…`);
-          await attachedRequest("users/" + operation.action, operation.payload);
+          const receipt = await attachedRequest("users/" + operation.action, operation.payload);
+          verifyReceipt(operation.action,operation.payload,receipt,knownIds);
           done++;
         }
         selected.clear();
@@ -2189,7 +2225,8 @@
       }
     }
     function makeBulkPlan(action,rows) {
-      if (!can(action) || !rows.length || rows.length > 100 || !rows.every(user=>opaqueId(user.id))) return null;
+      if (!can(action) || !rows.length || rows.length > 100 || !rows.every(user=>opaqueId(user.id)) ||
+          new Set(rows.map(user=>user.id)).size !== rows.length) return null;
       const plan = [];
       for (const user of rows) {
         if (action === "unbind_device") {

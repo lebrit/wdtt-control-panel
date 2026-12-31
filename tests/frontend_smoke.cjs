@@ -33,6 +33,12 @@ const users = fixtures.map(([label, down, up], i) => ({
   device_ids: i === 5 ? [] : i < 3 ? ["a".repeat(64), "b".repeat(64)] : ["c".repeat(64)], expires_at:i%2 ? 0 : 1956528000,
   is_deactivated:i===5, down_bytes:down*1048576, up_bytes:up*1048576, active_devices:i<3 ? 1 : 0
 }));
+const initialUsers = structuredClone(users);
+let fixtureLimit=10, nextId=100;
+const resetUsers = () => { users.splice(0,users.length,...structuredClone(initialUsers)); fixtureLimit=10; };
+const extraUser = (label="Mock extra", fields={}) => ({...structuredClone(initialUsers[0]),
+  id:(nextId++).toString(16).padStart(64,"0"), label, is_deactivated:false, device_ids:[], active_devices:0,
+  down_bytes:0, up_bytes:0, max_devices:1, expires_at:Math.floor(Date.now()/1000)+86400*30,...fields});
 const legacy = {
   overview: {service:{exists:true,active:true,ip_forward:"1",binary:true},stats:{active:2,total:5,up_gb:"0.10",down_gb:"0.20"},
     users:6,devices:8,system:{cpu_percent:18.4,memory:{total:2147483648,used:805306368,percent:37.5},load_average:[0.25]},
@@ -69,10 +75,30 @@ const server = createServer(async (req,res)=>{
   if(mode==="unknown") return result({});
   if(mode!=="legacy" && name==="attached/capabilities") return result(deployment);
   if(mode!=="legacy" && name==="attached/overview") return result({deployment,admin_api_reachable:true,
-    users:6,devices:8,active_devices:3,generated_password_limit:10,stats:null,host_metrics:null,tunnel_health:null,quota:null});
-  if(mode!=="legacy" && name==="attached/users") return result({mode:"attached",users,password_limit:10,limit_source:"stock v1.5.1"});
-  if(post && name==="attached/users/profile") return result({id:users[0].id,qwdtt_url:profile,rawPort:56003,directPort:null});
-  if(post && /^attached\/users\/(create|update|delete|deactivate|activate|unbind-device)$/.test(name)) return result({});
+    users:users.length,devices:users.reduce((n,u)=>n+u.device_ids.length,0),active_devices:users.reduce((n,u)=>n+(u.active_devices||0),0),generated_password_limit:fixtureLimit,stats:null,host_metrics:null,tunnel_health:null,quota:null});
+  if(mode!=="legacy" && name==="attached/users") return result({mode:"attached",users,password_limit:fixtureLimit,limit_source:"stock v1.5.1"});
+  if(post && name==="attached/users/profile") return result({id:requests.at(-1).body.id,qwdtt_url:profile,rawPort:56003,directPort:null});
+  if(post && /^attached\/users\/(create|update|delete|deactivate|activate|unbind-device)$/.test(name)) {
+    const action=name.split("/").at(-1), payload=requests.at(-1).body;
+    if(action==="create"){
+      if(users.length>=Math.min(10,fixtureLimit)) return respond("application/json",JSON.stringify({ok:false,code:"native_conflict"}),409);
+      const fresh=extraUser(payload.label,{max_devices:payload.max_devices??1,expires_at:Math.floor(Date.now()/1000)+86400*(payload.days??30)});
+      users.push(fresh); return result(fresh);
+    }
+    const row=users.find(u=>u.id===payload.id);
+    if(!row) return respond("application/json",JSON.stringify({ok:false,code:"user_not_found"}),404);
+    if(action==="update"){
+      if("label" in payload)row.label=payload.label;
+      if("max_devices" in payload)row.max_devices=payload.max_devices;
+      if("days" in payload)row.expires_at=Math.floor(Date.now()/1000)+86400*payload.days;
+    } else if(action==="delete"){
+      users.splice(users.indexOf(row),1);return result({id:payload.id,deleted:true});
+    } else if(action==="activate"||action==="deactivate") row.is_deactivated=action==="deactivate";
+    else if(action==="unbind-device"){
+      row.device_ids=row.device_ids.filter(id=>id!==payload.device_id);row.active_devices=0;
+    }
+    return result(row);
+  }
   errors.push("Unexpected request "+name);
   respond("application/json","{}",404);
 });
@@ -113,8 +139,9 @@ async function run(){
     const page=await browser.newPage({locale:"ru-RU",timezoneId:"UTC",viewport:{width:1440,height:1000}});
     page.setDefaultTimeout(4500);
     page.on("pageerror", e=>errors.push(e.message));
-    let expectedBulkFailure=false;
+    let expectedBulkFailure=false, expectedSingleFailure=false;
     page.on("console",m=>{
+      if(expectedSingleFailure && m.location().url.endsWith("/attached/users/create") && (m.text().includes("400") || m.text().includes("409"))) return;
       if(expectedBulkFailure && m.location().url.endsWith("/attached/users/delete") && m.text().includes("502")) return;
       if(mode==="conflict" && m.location().url.endsWith("/attached/capabilities") && m.text().includes("409")) {
         console.log("Expected simulated 409, verify no legacy bootstrap");return;
@@ -226,12 +253,14 @@ async function run(){
       await page.check("#q-select-all");
       await page.selectOption("#q-bulk-action","unbind_device");
       const unbindBefore=confirmedPosts().length;
+      const expectedUnbound=new Set([users[0],users[2]].flatMap(u=>u.device_ids.map(id=>[u.id,id].join(":"))));
       page.once("dialog",d=>d.accept());
       await page.click("#q-bulk-apply");
       await waitBatch(4);
       assert.deepEqual(confirmedPosts().slice(unbindBefore).map(r=>r.name),Array(4).fill("attached/users/unbind-device"));
       const unbound=confirmedPosts().slice(unbindBefore).map(r=>[r.body.id,r.body.device_id].join(":"));
-      assert.deepEqual(new Set(unbound),new Set([users[0],users[2]].flatMap(u=>u.device_ids.map(id=>[u.id,id].join(":")))));
+      assert.deepEqual(new Set(unbound),expectedUnbound);
+      assert.equal(users[0].device_ids.length+users[2].device_ids.length,0);
       // Filtering hides selected rows and clears their selection.
       await page.check("#q-select-all");
       await page.fill("#q-search","demo archive");
@@ -256,6 +285,8 @@ async function run(){
       await page.click("#q-content form button");
       await waitBatch(2);
       assert.deepEqual(confirmedPosts().slice(createBefore),[1,2].map(n=>({name:"attached/users/create",post:true,body:{label:"Demo batch #"+n,days:7,max_devices:2}})));
+      assert.equal(users.length,8);
+      assert.equal(new Set(users.map(u=>u.id)).size,8);
       // Unknown outcome after one committed write: stop the remaining batch, pause, do not replay.
       await page.check("#q-select-all");
       await page.selectOption("#q-bulk-action","delete");
@@ -269,7 +300,7 @@ async function run(){
       },{times:2});
       page.once("dialog",d=>d.accept());
       await page.click("#q-bulk-apply");
-      await page.waitForFunction(()=>document.querySelector("#q-bulk-result").textContent.includes("остановлена: подтверждено 1 из 6"));
+      await page.waitForFunction(()=>document.querySelector("#q-bulk-result").textContent.includes("остановлена: подтверждено 1 из 8"));
       await page.waitForLoadState("networkidle");
       assert.equal(attempts,2);
       expectedBulkFailure=false;
@@ -281,6 +312,53 @@ async function run(){
       await page.waitForSelector("#q-refresh:enabled");
       assert.equal(confirmedPosts().length-deleteBefore,1);
       assert.equal(await page.textContent("#q-selected"),"Выбрано 0");
+      assert.equal(users.length,7);
+      // Restore synthetic seed data only on test fixture (never a production workflow).
+      resetUsers();
+      await page.click("#q-refresh");
+      await page.waitForSelector("#q-refresh:enabled");
+      // A malformed list with duplicate opaque IDs is not actionable at all.
+      users.push(structuredClone(users[0]));
+      await page.click("#q-refresh");
+      await page.waitForSelector("#q-refresh:enabled");
+      assert(!await page.isVisible("#q-create"));
+      assert(await page.isDisabled("#q-bulk-apply"));
+      users.pop();
+      await page.click("#q-refresh");
+      await page.waitForSelector("#q-refresh:enabled");
+      // Even if a server reports an impossible expanded limit, stock capacity is capped at ten.
+      fixtureLimit=20;
+      users.push(extraUser("Extra A"),extraUser("Extra B"),extraUser("Extra C"));
+      await page.click("#q-refresh");await page.waitForSelector("#q-refresh:enabled");
+      await page.click("#q-bulk-create");assert.equal(await page.getAttribute("[name=quantity]","max"),"1");await page.click("#q-close");
+      users.push(extraUser("Extra D"));
+      await page.click("#q-refresh");await page.waitForSelector("#q-refresh:enabled");
+      assert(!await page.isVisible("#q-create"));assert(await page.isDisabled("#q-bulk-create"));
+      resetUsers();
+      await page.click("#q-refresh");await page.waitForSelector("#q-refresh:enabled");
+      // Malformed/wrong target confirmations cannot advance a batch, even with ok:true.
+      const rejectReceipt=async(action,routeName,receipt,filter="demo phone",expectedN=2)=>{
+        await page.fill("#q-search",filter);await page.check("#q-select-all");await page.selectOption("#q-bulk-action",action);
+        const start=confirmedPosts().length;let seen=0;
+        await page.route("**/attached/users/"+routeName,async route=>{seen++;await route.fulfill({json:{ok:true,result:receipt}})},{times:1});
+        page.once("dialog",d=>d.accept());await page.click("#q-bulk-apply");
+        await page.waitForFunction(n=>document.querySelector("#q-bulk-result").textContent.includes("остановлена: подтверждено 0 из "+n),expectedN);
+        assert.equal(seen,1);assert.equal(confirmedPosts().length,start);assert(await page.isDisabled("#q-bulk-apply"));
+        await page.click("#q-refresh");await page.waitForSelector("#q-refresh:enabled");assert.equal(confirmedPosts().length,start);
+      };
+      await rejectReceipt("delete","delete",{});
+      await rejectReceipt("delete","delete",{id:users[0].id,deleted:false});
+      await rejectReceipt("deactivate","deactivate",{id:users[1].id,is_deactivated:true});
+      await rejectReceipt("deactivate","deactivate",{id:users[0].id,is_deactivated:false});
+      await rejectReceipt("unbind_device","unbind-device",{id:users[0].id,device_ids:users[0].device_ids},"phone a",2);
+      await page.click("#q-bulk-create");
+      await page.fill("[name=prefix]","Duplicate receipt");await page.fill("[name=quantity]","2");
+      const duplicateStart=confirmedPosts().length;
+      await page.route("**/attached/users/create",route=>route.fulfill({json:{ok:true,result:{id:users[0].id,label:"Duplicate receipt #1",max_devices:1,is_deactivated:false}}}),{times:1});
+      page.once("dialog",d=>d.accept());await page.click("#q-content form button");
+      await page.waitForFunction(()=>document.querySelector("#q-bulk-result").textContent.includes("остановлена: подтверждено 0 из 2"));
+      assert.equal(confirmedPosts().length,duplicateStart);await page.click("#q-close");
+      await page.click("#q-refresh");await page.waitForSelector("#q-refresh:enabled");assert.equal(confirmedPosts().length,duplicateStart);
       await page.fill("#q-search","phone a");
       assert.equal(await page.locator(".q-row").count(),1);
       await page.click("[data-export]");
@@ -311,11 +389,13 @@ async function run(){
         await page.waitForSelector("#q-refresh:enabled");
         assert.deepEqual(requests.filter(r=>r.post).at(-1),{name:"attached/users/"+action,post:true,body});
       };
+      const originalId=users[0].id, archiveId=users[5].id;
       await page.click("[data-details]");
       await page.fill("[name=label]","Новая метка");
       await page.fill("[name=days]","7");
       await page.click("#q-content form button");
-      await posted("update",{id:users[0].id,label:"Новая метка",days:7});
+      await posted("update",{id:originalId,label:"Новая метка",days:7});
+      await page.fill("#q-search","Новая метка");
       await page.click("#q-create");
       assert.equal(await page.locator("[name=ports]").count(),0);
       assert.equal(await page.getAttribute("[name=days]","max"),"365");
@@ -327,13 +407,37 @@ async function run(){
         ["Отключить доступ","deactivate",{}],["Удалить пользователя","delete",{}]]) {
         await page.click("[data-details]");
         await page.locator("#q-content").getByRole("button",{name:title,exact:true}).click();
-        await posted(key,{id:users[0].id,...extra});
+        await posted(key,{id:originalId,...extra});
       }
       await page.fill("#q-search","");
       await page.selectOption("#q-filter",{label:"Отключён"});
       await page.click("[data-details]");
       await page.locator("#q-content").getByRole("button",{name:"Включить доступ",exact:true}).click();
-      await posted("activate",{id:users[5].id});
+      await posted("activate",{id:archiveId});
+      resetUsers();await page.selectOption("#q-filter","");
+      await page.click("#q-refresh");await page.waitForSelector("#q-refresh:enabled");
+      // Current overview must advertise fresh attached capabilities, not reuse initial permissions.
+      for(const deployment of [undefined,{mode:"legacy",capabilities:caps},{mode:"attached",capabilities:null}]){
+        const before=requests.length;
+        await page.route("**/attached/overview",route=>route.fulfill({json:{ok:true,result:{admin_api_reachable:true,deployment}}}),{times:1});
+        await page.click("#q-refresh");await page.waitForSelector("#q-refresh:enabled");
+        assert(!await page.isVisible("#q-create"));assert(await page.isDisabled("#q-bulk-apply"));
+        assert.equal(requests.length,before,"malformed current capabilities must not request stale users list");
+        await page.click("#q-refresh");await page.waitForSelector("#q-refresh:enabled");assert(await page.isVisible("#q-create"));
+      }
+      // Local invalid_input can be corrected; native rejection/conflict always reconciles first.
+      for(const [status,code] of [[400,"invalid_input"],[400,"native_rejected"],[409,"native_conflict"]]){
+        const before=confirmedPosts().length;expectedSingleFailure=true;
+        await page.route("**/attached/users/create",route=>route.fulfill({status,json:{ok:false,code}}),{times:1});
+        await page.click("#q-create");await page.fill("[name=label]","Test rejection");await page.click("#q-content form button");
+        if(code==="invalid_input"){
+          await page.getByText("Проверьте значения полей.",{exact:true}).waitFor();assert(await page.isEnabled("#q-content form button"));
+        }else{
+          await page.waitForSelector("#q-error");assert(await page.isDisabled("#q-content form button"));assert(!await page.isVisible("#q-create"));
+        }
+        await page.waitForLoadState("networkidle");expectedSingleFailure=false;assert.equal(confirmedPosts().length,before);
+        await page.click("#q-close");await page.click("#q-refresh");await page.waitForSelector("#q-refresh:enabled");assert.equal(confirmedPosts().length,before);
+      }
       // Ambiguous create must be reconciled, including after closing the dialog.
       const simulate = async (path,json) => page.route("**/attached/"+path,route=>route.fulfill({json}),{times:1});
       await simulate("users/create",{ok:false,code:"native_outcome_unknown"});
@@ -359,6 +463,7 @@ async function run(){
       await page.waitForSelector("#q-api.q-ok",{state:"attached"});
       assert(await page.isVisible("#q-create"));
       await page.selectOption("#q-filter","");
+      await page.fill("#q-search","phone a");
       for(const response of [
         {id:users[1].id,qwdtt_url:profile,rawPort:56003},
         {id:users[0].id,qwdtt_url:profile,rawPort:null},
@@ -380,6 +485,7 @@ async function run(){
       await page.locator("[data-details]").first().click();
       assert.equal(await page.locator("#q-content").getByText(/Отвязать устройство/).count(),0);
       await page.keyboard.press("Escape");
+      await page.fill("#q-search","");
       caps.users={list:true};
       caps.metrics={};
       users[0].label="<>"+ "a".repeat(90);

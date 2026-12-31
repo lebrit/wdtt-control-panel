@@ -22,6 +22,10 @@ confirm each batch, and call only the existing per-user routes sequentially
 (up to 100 operations; bulk creation up to 10 users and remaining reported
 password capacity). They stop at the first error, report the confirmed count,
 and require a manual list refresh before further changes; no automatic replay.
+Every successful write must also confirm the intended opaque ID and action state
+(or a distinct new ID on creation). A malformed receipt is an unknown outcome.
+A malformed or missing current attached capability declaration never reuses
+previous rights; the view pauses instead.
 
 
 ## Configuration
