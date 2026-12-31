@@ -2040,7 +2040,8 @@
           scope+" · "+tTimestamp(item.observed_at)+(known && !up && tReason[item.reason_code] ? " · "+tReason[item.reason_code] : ""),
           null,known && !up);
       });
-      $("#q-telemetry-egress-summary").textContent = egresses.length ? [
+      const egressSummary = $("#q-telemetry-egress-summary");
+      if (egressSummary) egressSummary.textContent = egresses.length ? [
         "Всего "+egresses.length, "Успешно "+egressCounts.up, "Ошибки "+egressCounts.down,
         "Нет данных "+egressCounts.unknown, ...(egressCounts.stale ? ["Устарело "+egressCounts.stale] : [])
       ].join(" · ") : "Нет подтверждённых наблюдений";
@@ -2067,7 +2068,8 @@
         return tItem(item.name || "Маршрут",selection,
           [order,reason,tTimestamp(item.observed_at)].filter(Boolean).join(" · "));
       });
-      $("#q-telemetry-route-summary").textContent = routes.length ? [
+      const routeSummary = $("#q-telemetry-route-summary");
+      if (routeSummary) routeSummary.textContent = routes.length ? [
         "Всего "+routes.length, "Основной "+routeCounts.primary, "Резерв "+routeCounts.fallback,
         "Нет выхода "+routeCounts.no_egress, "Нет данных "+routeCounts.unknown,
         ...(routeCounts.stale ? ["Устарело "+routeCounts.stale] : [])
