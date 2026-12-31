@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import select
 import signal
 import socket
 import stat
@@ -26,6 +28,8 @@ ROOT = Path("/var/lib/qwdtt-managed-controller")
 RUN = Path("/run/qwdtt-managed-controller")
 BINARY = Path("/opt/qwdtt-managed-controller/bin/xray")
 NETNS = Path("/run/netns/qwdtt-managed-controller")
+SYSTEMCTL = Path("/usr/bin/systemctl")
+UNIT = "qwdtt-managed-controller.service"
 HEX = re.compile(r"[a-f0-9]{64}\Z")
 LABEL = re.compile(r"[A-Za-z0-9_-]{1,32}\Z")
 MUTATIONS = {"apply", "rollback"}
@@ -137,6 +141,107 @@ def trusted_path(path, leaf_is_dir=True):
                 not (stat.S_ISDIR(s.st_mode) if not leaf or leaf_is_dir
                      else stat.S_ISREG(s.st_mode))):
             raise ControllerError("controller_unavailable")
+
+
+def trusted_binary(path):
+    trusted_path(path, leaf_is_dir=False)
+    if path.lstat().st_mode & (stat.S_ISUID | stat.S_ISGID):
+        raise ControllerError("controller_unavailable")
+    try:
+        # Even an empty capability attribute is unexpected. Never execute it.
+        os.getxattr(path, "security.capability", follow_symlinks=False)
+    except OSError as exc:
+        # ENODATA: absent. ENOTSUP: filesystem cannot carry this attribute.
+        if exc.errno not in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise ControllerError("controller_unavailable") from None
+    else:
+        raise ControllerError("controller_unavailable")
+
+
+def kernel_no_new_privileges():
+    try:
+        fields = [line.partition(":")[2].strip() for line in
+                  Path("/proc/self/status").read_text().splitlines()
+                  if line.startswith("NoNewPrivs:")]
+        return fields == ["1"]
+    except OSError:
+        return False
+
+
+def unit_properties():
+    """Fixed, read-only systemd query, exactly one named unit, bounded output."""
+    trusted_binary(SYSTEMCTL)
+    args = [str(SYSTEMCTL), "show", "--no-pager", "--property=Id",
+            "--property=MainPID", "--property=ControlPID",
+            "--property=KillMode", "--property=NoNewPrivileges", UNIT]
+    p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, close_fds=True,
+                         env={"PATH": "/usr/bin:/bin", "LANG": "C"})
+    stop = time.monotonic() + 3
+    data = bytearray()
+    try:
+        while True:
+            remaining = stop - time.monotonic()
+            if remaining <= 0 or not select.select([p.stdout], [], [], remaining)[0]:
+                raise ControllerError("controller_unavailable")
+            chunk = os.read(p.stdout.fileno(), min(1024, 4097-len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+            if len(data) > 4096:
+                raise ControllerError("controller_unavailable")
+        if p.wait(timeout=max(0.01, stop-time.monotonic())) != 0:
+            raise ControllerError("controller_unavailable")
+        props = {}
+        for line in data.decode("ascii").splitlines():
+            key, sep, value = line.partition("=")
+            if not sep or key in props:
+                raise ControllerError("controller_unavailable")
+            props[key] = value
+        exact(props, ("Id", "MainPID", "ControlPID", "KillMode", "NoNewPrivileges"))
+        return props
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait(timeout=1)
+        p.stdout.close()
+
+
+def verify_supervisor(operation):
+    # A caller cannot turn on NNP by a JSON flag. Check actual kernel state;
+    # exec preserves this irreversible bit in the dedicated child.
+    if not kernel_no_new_privileges():
+        raise ControllerError("controller_unavailable")
+    # Require the fixed service membership, not just a spoofable env variable.
+    cgroups = []
+    for line in Path("/proc/self/cgroup").read_text().splitlines():
+        _, controllers, path = line.split(":", 2)
+        if controllers in ("", "name=systemd"):
+            cgroups.append(path)
+    if not cgroups or any(not x.startswith("/") or Path(x).name != UNIT for x in cgroups):
+        raise ControllerError("controller_unavailable")
+    props = unit_properties()
+    pid = str(os.getpid())
+    valid_pid = props["MainPID"] == pid or (operation == "initialize" and props["ControlPID"] == pid)
+    if (props["Id"] != UNIT or props["KillMode"] != "control-group" or
+            props["NoNewPrivileges"] != "yes" or not valid_pid):
+        raise ControllerError("controller_unavailable")
+
+
+def verify_accounts(runner, panel, runner_group, panel_group, runner_groups, accounts, groups):
+    # A shared or privileged GID would let another local role read the
+    # runner's config or inherit unrelated permissions. No extra groups.
+    if (runner.pw_name != "qwdtt-managed-runner" or panel.pw_name != "qwdtt-panel" or
+            runner_group.gr_name != "qwdtt-managed-runner" or panel_group.gr_name != "qwdtt-panel" or
+            type(runner.pw_uid) is not int or type(panel.pw_uid) is not int or
+            runner.pw_uid <= 0 or panel.pw_uid <= 0 or runner.pw_uid == panel.pw_uid or
+            runner.pw_gid <= 0 or runner.pw_gid != runner_group.gr_gid or
+            panel_group.gr_gid <= 0 or runner.pw_gid == panel_group.gr_gid or
+            panel.pw_gid != panel_group.gr_gid or set(runner_groups) != {runner.pw_gid} or
+            set(runner_group.gr_mem) - {runner.pw_name} or
+            any(a.pw_name != runner.pw_name and (a.pw_gid == runner.pw_gid or a.pw_uid == runner.pw_uid) for a in accounts) or
+            any(g.gr_name != runner_group.gr_name and g.gr_gid == runner_group.gr_gid for g in groups)):
+        raise ControllerError("controller_unavailable")
 
 
 class Store:
@@ -479,6 +584,8 @@ class XrayRunner:
         argv += ["-config", str(config)]
         options = {}
         if self.uid is not None:
+            if self.uid <= 0 or self.gid is None or self.gid <= 0 or not kernel_no_new_privileges():
+                raise ControllerError("controller_unavailable")
             options.update(user=self.uid, group=self.gid, extra_groups=[])
         return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, close_fds=True,
@@ -645,6 +752,7 @@ def main(argv=None):
     import grp
     import pwd
     try:
+        verify_supervisor(args.operation)
         # Never instantiate in the host or an arbitrary namespace. Owner
         # provisions/reviews the dedicated handoff separately.
         if (not os.path.samestat(NETNS.stat(), Path("/proc/self/ns/net").stat())
@@ -652,12 +760,13 @@ def main(argv=None):
             raise ControllerError("controller_unavailable")
         trusted_path(ROOT)
         trusted_path(NETNS, leaf_is_dir=False)
-        trusted_path(BINARY, leaf_is_dir=False)
+        trusted_binary(BINARY)
         runner = pwd.getpwnam("qwdtt-managed-runner")
         panel = pwd.getpwnam("qwdtt-panel")
         panel_group = grp.getgrnam("qwdtt-panel")
-        if not runner.pw_uid or not panel.pw_uid or runner.pw_uid == panel.pw_uid:
-            raise ControllerError("controller_unavailable")
+        runner_group = grp.getgrnam("qwdtt-managed-runner")
+        verify_accounts(runner, panel, runner_group, panel_group,
+                        os.getgrouplist(runner.pw_name, runner.pw_gid), pwd.getpwall(), grp.getgrall())
         store = Store(ROOT, owner_uid=0, runner_gid=runner.pw_gid)
         try:
             with store.lock("daemon.lock"):
@@ -689,7 +798,7 @@ def main(argv=None):
                         proc.stop()
         finally:
             store.close()
-    except (ControllerError, OSError, KeyError, ValueError, AttributeError):
+    except (ControllerError, OSError, KeyError, ValueError, AttributeError, subprocess.TimeoutExpired):
         # No paths, subprocess output, credentials or user traffic in logs.
         raise SystemExit("controller_unavailable") from None
 
