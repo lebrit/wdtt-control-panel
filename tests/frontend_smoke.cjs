@@ -82,7 +82,7 @@ const server = createServer(async (req,res)=>{
     const action=name.split("/").at(-1), payload=requests.at(-1).body;
     if(action==="create"){
       if(users.length>=Math.min(10,fixtureLimit)) return respond("application/json",JSON.stringify({ok:false,code:"native_conflict"}),409);
-      const fresh=extraUser(payload.label,{max_devices:payload.max_devices??1,expires_at:Math.floor(Date.now()/1000)+86400*(payload.days??30)});
+      const fresh=extraUser(payload.label,{max_devices:payload.max_devices??1,expires_at:Math.floor(Date.now()/1000)+86400*(payload.days??30),vk_hash_present:Boolean(payload.vk_hash)});
       users.push(fresh); return result(fresh);
     }
     const row=users.find(u=>u.id===payload.id);
@@ -91,6 +91,7 @@ const server = createServer(async (req,res)=>{
       if("label" in payload)row.label=payload.label;
       if("max_devices" in payload)row.max_devices=payload.max_devices;
       if("days" in payload)row.expires_at=Math.floor(Date.now()/1000)+86400*payload.days;
+      if("vk_hash" in payload)row.vk_hash_present=Boolean(payload.vk_hash);
     } else if(action==="delete"){
       users.splice(users.indexOf(row),1);return result({id:payload.id,deleted:true});
     } else if(action==="activate"||action==="deactivate") row.is_deactivated=action==="deactivate";
@@ -138,6 +139,12 @@ async function run(){
   try {
     const page=await browser.newPage({locale:"ru-RU",timezoneId:"UTC",viewport:{width:1440,height:1000}});
     page.setDefaultTimeout(4500);
+    // Test long-lived forms/batches without waiting two minutes in real time.
+    await page.addInitScript(()=>{
+      let advance=0; const now=performance.now.bind(performance);
+      Object.defineProperty(performance,"now",{value:()=>now()+advance});
+      window.advanceManagementClock=ms=>{advance+=ms};
+    });
     page.on("pageerror", e=>errors.push(e.message));
     let expectedBulkFailure=false, expectedSingleFailure=false;
     page.on("console",m=>{
@@ -359,6 +366,53 @@ async function run(){
       await page.waitForFunction(()=>document.querySelector("#q-bulk-result").textContent.includes("остановлена: подтверждено 0 из 2"));
       assert.equal(confirmedPosts().length,duplicateStart);await page.click("#q-close");
       await page.click("#q-refresh");await page.waitForSelector("#q-refresh:enabled");assert.equal(confirmedPosts().length,duplicateStart);
+      // A stale modal cannot dispatch any write even if submit is triggered after the button is disabled.
+      await page.click("#q-bulk-create");
+      await page.fill("[name=prefix]","Expired draft");
+      const staleModalStart=confirmedPosts().length;
+      await page.evaluate(()=>{window.advanceManagementClock(120001);document.dispatchEvent(new Event("visibilitychange"))});
+      await page.waitForSelector("#q-error");
+      assert((await page.textContent("#q-error")).includes("устарели"));
+      assert(await page.isDisabled("#q-content form button"));
+      await page.evaluate(()=>document.querySelector("#q-content form").dispatchEvent(new Event("submit",{bubbles:true,cancelable:true})));
+      assert.equal(confirmedPosts().length,staleModalStart);
+      await page.click("#q-close");await page.click("#q-refresh");await page.waitForSelector("#q-refresh:enabled");
+      assert.equal(confirmedPosts().length,staleModalStart);
+      // The stamp is anchored at the beginning of both GETs, not when the list response arrives.
+      await page.route("**/attached/users",async route=>{
+        const response=await route.fetch();await page.evaluate(()=>window.advanceManagementClock(120001));await route.fulfill({response});
+      },{times:1});
+      await page.click("#q-refresh");await page.waitForSelector("#q-refresh:enabled");
+      assert((await page.textContent("#q-error")).includes("устарели"));assert(!await page.isVisible("#q-create"));
+      assert.equal(confirmedPosts().length,staleModalStart);
+      await page.click("#q-refresh");await page.waitForSelector("#q-refresh:enabled");
+      // Expiry after the first real receipt stops the second planned write, without replay.
+      await page.fill("#q-search","demo phone");await page.check("#q-select-all");await page.selectOption("#q-bulk-action","deactivate");
+      const staleBatchStart=confirmedPosts().length;
+      await page.route("**/attached/users/deactivate",async route=>{
+        const response=await route.fetch();await page.evaluate(()=>window.advanceManagementClock(120001));await route.fulfill({response});
+      },{times:1});
+      page.once("dialog",d=>d.accept());await page.click("#q-bulk-apply");
+      await page.waitForFunction(()=>document.querySelector("#q-bulk-result").textContent.includes("остановлена: подтверждено 1 из 2"));
+      assert((await page.textContent("#q-bulk-result")).includes("устарели"));
+      assert.equal(confirmedPosts().length,staleBatchStart+1);
+      await page.click("#q-refresh");await page.waitForSelector("#q-refresh:enabled");
+      assert.equal(confirmedPosts().length,staleBatchStart+1);
+      resetUsers();await page.click("#q-refresh");await page.waitForSelector("#q-refresh:enabled");
+      // Wrong expiry or VK-present receipt is unknown, even with correct ID and label.
+      for(const field of ["days","vk_hash"]){
+        await page.click("#q-create");
+        await page.fill("[name=label]","Receipt check");
+        const payload=field==="days"?"7":"QA-fixture-hash";
+        await page.fill("[name="+field+"]",payload);
+        const before=confirmedPosts().length;
+        const wrong={...extraUser("Receipt check"),expires_at:Math.floor(Date.now()/1000)+60,vk_hash_present:false};
+        await page.route("**/attached/users/create",route=>route.fulfill({json:{ok:true,result:wrong}}),{times:1});
+        await page.click("#q-content form button");await page.waitForSelector("#q-error");
+        assert(await page.isDisabled("#q-content form button"));assert.equal(confirmedPosts().length,before);
+        await page.click("#q-close");await page.click("#q-refresh");await page.waitForSelector("#q-refresh:enabled");
+        assert.equal(confirmedPosts().length,before);
+      }
       await page.fill("#q-search","phone a");
       assert.equal(await page.locator(".q-row").count(),1);
       await page.click("[data-export]");

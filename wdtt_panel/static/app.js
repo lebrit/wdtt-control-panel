@@ -1826,6 +1826,11 @@
     };
 
     let users = [], capabilities = config.capabilities || config, loaded = false, passwordLimit = null;
+    // Management rights/data expire independently of local read-only telemetry.
+    // Stamp is assigned only after a complete attached overview + list.
+    const MANAGEMENT_TTL_MS = 120000;
+    const MANAGEMENT_STALE = "Данные управления устарели. Закройте окно и нажмите «Обновить». Проверьте список перед изменениями.";
+    let managementStamp = null, managementExpiry = null;
     const selected = new Set();
     const opaqueId = id => typeof id === "string" && /^[0-9a-f]{64}$/.test(id);
     const modal = $("#q-modal"), content = $("#q-content"), message = $("#q-message");
@@ -2062,7 +2067,7 @@
       if (!directory()) selected.clear();
       const shown = new Set(matches.map(user=>user.id));
       for (const id of selected) if (!shown.has(id)) selected.delete(id);
-      const enabled = directory() && loaded && !paused && !saving;
+      const enabled = directory() && managementFresh() && !saving;
       $("#q-bulk").hidden = !directory();
       $("#q-selected").textContent = `Выбрано ${selected.size}`;
       const all = $("#q-select-all");
@@ -2128,8 +2133,44 @@
     }
 
     let paused = false, saving = false;
+    function managementAge() {
+      if (!managementStamp) return Infinity;
+      const mono = performance.now() - managementStamp.mono;
+      const wall = Date.now() - managementStamp.wall;
+      if (!Number.isFinite(mono) || mono < 0 || !Number.isFinite(wall)) return Infinity;
+      // Wall-forward or suspended monotonic clock can only shorten the safe lifetime.
+      return Math.max(mono,wall,0);
+    }
+    function managementFresh() {
+      return !paused && loaded && managementStamp?.mode === "attached" &&
+        managementStamp.rights === capabilities && managementAge() < MANAGEMENT_TTL_MS;
+    }
+    const capabilityFor = action => action === "unbind-device" ? "unbind_device" : action;
+    function managementAllows(action) { return managementFresh() && (!action || can(capabilityFor(action))); }
+    function expireManagementIfStale() {
+      if (managementStamp && !paused && !managementFresh()) {
+        pause(MANAGEMENT_STALE,"Данные устарели");
+        if (modal.open) {
+          message.textContent = MANAGEMENT_STALE;
+          content.querySelectorAll("button").forEach(button=>button.disabled=true);
+        }
+      }
+    }
+    function scheduleManagementExpiry() {
+      clearTimeout(managementExpiry);
+      if (!managementStamp) return;
+      const remaining = MANAGEMENT_TTL_MS-managementAge();
+      if (!(remaining>0)) { expireManagementIfStale(); return; }
+      managementExpiry = setTimeout(()=>{ if (managementFresh()) scheduleManagementExpiry(); else expireManagementIfStale(); },Math.ceil(remaining));
+    }
+    function requireManagement(action) {
+      expireManagementIfStale();
+      return managementAllows(action);
+    }
     function pause(reason, status = "Нет данных") {
       paused = true;
+      managementStamp = null;
+      clearTimeout(managementExpiry);
       $("#q-error").textContent = reason;
       $("#q-error").hidden = false;
       $("#q-api").textContent = status;
@@ -2161,6 +2202,8 @@
       ++telemetryGeneration; // supersede any older independent snapshot read
       let receivedOverview = false;
       const telemetryStarted = tClock();
+      // Same earliest request clock, never reset at receipt or after opening a form.
+      const managementStarted = telemetryStarted;
       try {
         const overview = await attachedRequest("overview");
         const rights = overview.deployment?.capabilities;
@@ -2183,6 +2226,9 @@
         capabilities = rights;
         users = result?.users || [];
         loaded = !!result;
+        managementStamp = loaded ? {...managementStarted,mode:"attached",rights} : null;
+        if (loaded && !managementFresh()) { expireManagementIfStale(); return; }
+        scheduleManagementExpiry();
         $("#q-api").textContent = "API доступен";
         $("#q-api").classList.add("q-ok");
         $("#q-count").textContent = count(overview.users) ? overview.users : result?.users.length ?? "—";
@@ -2192,7 +2238,7 @@
         $("#q-devices").textContent = count(overview.devices) ? overview.devices : "—";
         $("#q-active").textContent = count(overview.active_devices) ? `Активных устройств · ${overview.active_devices}` : "Активность неизвестна";
         $("#q-sync").textContent = `Обновлено в ${new Date().toLocaleTimeString("ru-RU")} · каждые 30 с`;
-        $("#q-create").hidden = !can("create") || remainingCapacity() < 1;
+        $("#q-create").hidden = !managementAllows("create") || remainingCapacity() < 1;
         $("#q-error").hidden = true;
         chart();
         list();
@@ -2220,7 +2266,7 @@
     }
 
     async function exportProfile(user) {
-      if (paused || saving || $("#q-refresh").disabled) return;
+      if (saving || $("#q-refresh").disabled || !requireManagement("export_profile")) return;
       const current = open(label(user), "<p>Получаем профиль…</p>");
       try {
         const result = await attachedRequest("users/profile", {id:user.id});
@@ -2271,8 +2317,21 @@
     }
 
     // A successful HTTP envelope alone is not evidence that the intended mutation committed.
-    function verifyReceipt(action, payload, receipt, knownIds) {
+    function verifyReceipt(action, payload, receipt, knownIds, requestWall) {
       if (!receipt || !opaqueId(receipt.id)) throw new Error("Unconfirmed mutation receipt");
+      if (action === "create" || action === "update") {
+        if ("days" in payload) {
+          // Native returns expiry, not requested days. Accept the request interval
+          // plus bounded clock skew; larger discrepancies require reconciliation.
+          const seconds = payload.days * 86400, skew = 300;
+          const earliest = Math.floor(requestWall/1000) + seconds - skew;
+          const latest = Math.floor(Date.now()/1000) + seconds + skew;
+          if (!Number.isSafeInteger(payload.days) || !count(receipt.expires_at) ||
+              !Number.isFinite(earliest) || !Number.isFinite(latest) || receipt.expires_at < earliest ||
+              receipt.expires_at > latest || receipt.expires_at <= 0) throw new Error("Unconfirmed expiry receipt");
+        }
+        if ("vk_hash" in payload && receipt.vk_hash_present !== Boolean(payload.vk_hash)) throw new Error("Unconfirmed VK metadata");
+      }
       if (action === "create") {
         if (knownIds.has(receipt.id) || (payload.label && receipt.label !== payload.label) ||
             ("max_devices" in payload && receipt.max_devices !== payload.max_devices) || receipt.is_deactivated !== false) {
@@ -2297,15 +2356,17 @@
       } else throw new Error("Unsupported mutation");
     }
     async function submit(action, payload) {
-      if (paused || saving || (action === "create" && remainingCapacity() < 1)) return;
+      if (saving || $("#q-refresh").disabled || !requireManagement(action) || (action === "create" && remainingCapacity() < 1)) return;
       saving = true;
       const current = generation;
       const buttons = [...content.querySelectorAll("button")];
       buttons.forEach(button => button.disabled = true);
       message.textContent = "Сохраняем…";
       try {
+        const requestWall = Date.now();
+        const knownIds = new Set(users.map(user=>user.id));
         const receipt = await attachedRequest("users/" + action, payload);
-        verifyReceipt(action,payload,receipt,new Set(users.map(user=>user.id)));
+        verifyReceipt(action,payload,receipt,knownIds,requestWall);
         if (generation === current) {
           close();
           toast("Изменения сохранены");
@@ -2314,7 +2375,7 @@
         await refresh();
       } catch (error) {
         saving = false;
-        if (error.status === 400 && error.code === "invalid_input") {
+        if (error.status === 400 && error.code === "invalid_input" && managementAllows(action)) {
           // Only validation rejected locally is known not to reach the native server.
           if (generation !== current) return;
           message.textContent = "Проверьте значения полей.";
@@ -2330,7 +2391,7 @@
     }
 
     function edit(user) {
-      if (paused || saving || $("#q-refresh").disabled) return;
+      if (saving || $("#q-refresh").disabled || !requireManagement()) return;
       if (!user && remainingCapacity() < 1) return;
       const editable = user ? can("update") : can("create");
       open(user ? label(user) : "Новый пользователь", editable ? `
@@ -2391,7 +2452,7 @@
 
     const bulkTitles = {activate:"Включить доступ",deactivate:"Отключить доступ",unbind_device:"Отвязать устройства",delete:"Удалить пользователей"};
     async function runBatch(plan) {
-      if (paused || saving || !loaded || $("#q-refresh").disabled || !plan.length || plan.length > 100 ||
+      if (saving || $("#q-refresh").disabled || !requireManagement() || !plan.length || plan.length > 100 ||
           new Set(plan.map(op=>JSON.stringify([op.action,op.payload]))).size !== plan.length) return;
       const knownIds = new Set(users.map(user=>user.id));
       if (knownIds.size !== users.length) return;
@@ -2405,9 +2466,11 @@
       const update = text => { progress.textContent = text; if (generation === current && modal.open) message.textContent = text; };
       try {
         for (const operation of plan) {
+          if (!managementAllows(operation.action)) throw new Error("management_stale");
           update(`Выполняется ${done+1} из ${plan.length}…`);
+          const requestWall = Date.now();
           const receipt = await attachedRequest("users/" + operation.action, operation.payload);
-          verifyReceipt(operation.action,operation.payload,receipt,knownIds);
+          verifyReceipt(operation.action,operation.payload,receipt,knownIds,requestWall);
           done++;
         }
         selected.clear();
@@ -2416,8 +2479,8 @@
         toast(`Готово: ${done} операций`);
         saving = false;
         await refresh();
-      } catch (_) {
-        const reason = `Массовая операция остановлена: подтверждено ${done} из ${plan.length}. Не повторяйте автоматически. Нажмите «Обновить» и проверьте список и остановившуюся операцию.`;
+      } catch (error) {
+        const reason = `Массовая операция остановлена: подтверждено ${done} из ${plan.length}. ${error.message === "management_stale" ? "Данные управления устарели. " : ""}Не повторяйте автоматически. Нажмите «Обновить» и проверьте список и остановившуюся операцию.`;
         update(reason);
         saving = false;
         pause(reason);
@@ -2448,7 +2511,7 @@
       return plan.length <= 100 ? plan : null;
     }
     function applyBulk() {
-      if (paused || saving || !loaded || $("#q-refresh").disabled) return;
+      if (saving || $("#q-refresh").disabled || !requireManagement()) return;
       const action = $("#q-bulk-action").value, rows = visibleUsers().filter(user=>selected.has(user.id));
       const plan = makeBulkPlan(action,rows);
       if (!plan) { $("#q-bulk-result").textContent = "Недостаточно данных или превышен лимит 100 операций. Обновите список или уменьшите выбор."; return; }
@@ -2460,7 +2523,7 @@ ${names}
       runBatch(plan);
     }
     function bulkCreate() {
-      if (paused || saving || !loaded || !can("create") || $("#q-refresh").disabled) return;
+      if (saving || $("#q-refresh").disabled || !requireManagement("create")) return;
       const available = remainingCapacity();
       if (!available) return;
       open("Создать несколько пользователей", `<p>Доступно по лимиту API: ${available}. Создание идёт последовательно.</p>
@@ -2474,7 +2537,7 @@ ${names}
       const form = content.querySelector("form");
       form.onsubmit = event => {
         event.preventDefault();
-        if (saving || paused || !loaded) return;
+        if (saving || !requireManagement("create")) return;
         const prefix = form.elements.prefix.value.trim(), quantity = Number(form.elements.quantity.value);
         const days = Number(form.elements.days.value), max_devices = Number(form.elements.max_devices.value);
         if (!prefix || prefix.length > 60 || !Number.isInteger(quantity) || quantity < 1 || quantity > remainingCapacity() ||
@@ -2513,13 +2576,14 @@ ${names.join(", ")}`)) return;
       if (document.hidden && modal.open && !content.querySelector("form")) close();
       if (!document.hidden) {
         drawTelemetry(); // expire immediately on resume, before any HTTP request
+        expireManagementIfStale();
         if (paused || modal.open || saving) refreshTelemetry(); else refresh();
       }
     });
     route();
     renderTelemetry(null);
     refresh();
-    setInterval(() => { if (!document.hidden) { if (paused || modal.open || saving) refreshTelemetry(); else refresh(); } }, 30000);
+    setInterval(() => { if (!document.hidden) { expireManagementIfStale(); if (paused || modal.open || saving) refreshTelemetry(); else refresh(); } }, 30000);
   }
 
   async function start() {

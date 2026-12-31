@@ -23,9 +23,18 @@ confirm each batch, and call only the existing per-user routes sequentially
 password capacity). They stop at the first error, report the confirmed count,
 and require a manual list refresh before further changes; no automatic replay.
 Every successful write must also confirm the intended opaque ID and action state
-(or a distinct new ID on creation). A malformed receipt is an unknown outcome.
-A malformed or missing current attached capability declaration never reuses
-previous rights; the view pauses instead.
+(or a distinct new ID on creation); requested expiry is checked against the
+request interval with bounded clock skew (up to five minutes), and requested
+VK hash presence is checked without exposing its value. A malformed receipt
+is an unknown outcome. A malformed or missing current attached capability
+declaration never reuses previous rights; the view pauses instead.
+Management observations expire after 120 seconds from the beginning of the
+last fully successful overview + users refresh. Monotonic time is the anchor;
+wall-clock jumps can shorten but not extend this lifetime. Expiry disables
+or removes mutation controls and stops a batch before its next write. A
+long-open form cannot send a stale write: close it, manually refresh and
+reconcile before preparing a new operation. Local read-only telemetry has
+its own observation-specific deadlines and does not restore management rights.
 
 
 ## Configuration
