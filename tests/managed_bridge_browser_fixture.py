@@ -41,7 +41,11 @@ def run():
                         elif cmd=="fail":controller.failure="outcome_unknown"
                         elif cmd=="recover":controller.failure=None
                         elif cmd=="external-change":controller.rev+=1
-                        if cmd in {"counts","verified","unverified","fail","recover","external-change"}:
+                        elif cmd=="wrong-preview":controller.wrong_preview=True
+                        elif cmd=="correct-preview":controller.wrong_preview=False
+                        elif cmd=="contradictory":controller.cap_override={"apply":True,"rollback":True,"handoff_verified":True,"reason_code":"health_gate_failed"}
+                        elif cmd=="clear-contradiction":controller.cap_override=None
+                        if cmd in {"counts","verified","unverified","fail","recover","external-change","wrong-preview","correct-preview","contradictory","clear-contradiction"}:
                             print(json.dumps({"ack":cmd,"revision":controller.rev,
                                 "mutations":[[op,payload] for op,payload in controller.requests if op in ("apply","rollback")],
                                 "native_mutations":sum(1 for r in case.native.state["requests"] if r[0]=="POST")}),flush=True)

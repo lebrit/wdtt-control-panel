@@ -30,6 +30,15 @@ async function run(){
   }
   await p.setViewportSize({width:390,height:844});
   const preview=async()=>{await p.fill("#q-managed-draft",JSON.stringify(PLAN_B));await p.click("#q-managed-preview");await p.waitForSelector("#q-managed-review");assert((await p.textContent("#q-managed-review-id")).includes("Ревизия"));assert((await p.textContent("#q-managed-diff")).includes("example.org"));};
+  await service.command("contradictory");await p.click("#q-managed-refresh");
+  await p.waitForFunction(()=>document.querySelector("#q-managed-message").textContent.includes("не прошла"));
+  assert(!await p.isVisible("#q-managed-workspace"));assert(!await p.isVisible("#q-managed-apply"));
+  assert.equal((await service.command("counts")).mutations.length,0);
+  await service.command("clear-contradiction");await p.click("#q-managed-refresh");await p.waitForSelector("#q-managed-preview:enabled");
+  await service.command("wrong-preview");await p.fill("#q-managed-draft",JSON.stringify(PLAN_B));await p.click("#q-managed-preview");
+  await p.waitForFunction(()=>document.querySelector("#q-managed-message").textContent.includes("не подтверждена"));
+  assert(!await p.isVisible("#q-managed-review"));assert(!await p.isVisible("#q-managed-apply"));
+  await service.command("correct-preview");await p.click("#q-managed-refresh");await p.waitForSelector("#q-managed-preview:enabled");
   await preview();assert(!await p.isVisible("#q-managed-apply"));
   await p.evaluate(()=>document.querySelector("#q-managed-apply").dispatchEvent(new Event("click")));
   assert.equal((await service.command("counts")).mutations.length,0);

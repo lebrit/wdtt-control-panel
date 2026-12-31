@@ -27,6 +27,8 @@ class MockController:
         self.rev = 1
         self.requests = []
         self.failure = None
+        self.wrong_preview = False
+        self.cap_override = None
 
     def state(self):
         return {"revision":self.rev,"state_hash":f"{self.rev:064x}","plan":self.current,"connectors":INVENTORY}
@@ -40,12 +42,13 @@ class MockController:
     def exchange(self, op, payload):
         self.requests.append((op,payload))
         if op in ("capabilities","status"):
-            return {"provided":True,"apply":self.verified,"preview":True,
-                    "rollback":self.verified and self.previous is not None,"scope":"qwdtt-owned-tcp",
-                    "health_scope":"local_listener","handoff_verified":self.verified,
-                    "reason_code":"ready" if self.verified else "handoff_unverified"}
+            cap={"provided":True,"apply":self.verified,"preview":True,
+                 "rollback":self.verified and self.previous is not None,"scope":"qwdtt-owned-tcp",
+                 "health_scope":"local_listener","handoff_verified":self.verified,
+                 "reason_code":"ready" if self.verified else "handoff_unverified"}
+            return {**cap,**(self.cap_override or {})}
         if op == "current": return self.state()
-        if op == "preview": return self.preview(payload["plan"])
+        if op == "preview": return self.preview(self.current if self.wrong_preview else payload["plan"])
         if op == "rollback_preview":
             if self.previous is None: raise bridge.ControllerBridgeError("no_previous")
             return self.preview(self.previous)
@@ -105,6 +108,26 @@ class BridgeTests(unittest.TestCase):
         c=self.mock.exchange("capabilities",{})
         c.update(apply=True,rollback=True,reason_code="ready")
         self.assertFalse(bridge.cap_result(c)["apply"])
+
+    def test_contradictory_capability_reason_and_wrong_preview_fail_closed(self):
+        self.mock.verified=True
+        good=self.mock.exchange("capabilities",{})
+        good.update(rollback=True)
+        for reason in ("handoff_unverified","controller_unavailable","health_gate_failed","rollback_failed"):
+            inconsistent={**good,"reason_code":reason}
+            cap=bridge.cap_result(inconsistent)
+            self.assertFalse(cap["apply"])
+            self.assertFalse(cap["rollback"])
+            self.assertFalse(cap["handoff_verified"])
+            self.assertEqual(cap["preview"],reason=="handoff_unverified")
+            self.bridge._exchange.side_effect=lambda op,body,cap=inconsistent: cap if op=="capabilities" else self.fail("unexpected controller operation")
+            with self.assertRaises(bridge.ControllerBridgeError):
+                self.bridge.dispatch("apply","POST",payload(self.mock.preview(PLAN_B)))
+        actual=self.mock.exchange
+        self.bridge._exchange.side_effect=lambda op,body: self.mock.preview(PLAN_A) if op=="preview" else actual(op,body)
+        with self.assertRaisesRegex(bridge.ControllerBridgeError,"controller_unavailable"):
+            self.bridge.dispatch("preview","POST",{"plan":PLAN_B})
+        self.assertEqual(self.bridge._exchange.call_args_list[-1].args[0],"preview")
 
     def test_verified_synthetic_exact_receipt_and_no_replay(self):
         self.mock.verified=True

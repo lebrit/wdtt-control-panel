@@ -175,10 +175,13 @@ def cap_result(value: Any) -> dict[str, Any]:
     safe = dict(obj)
     # Native P0 is not a verified traffic handoff. Never turn a configuration
     # switch or root-owner readiness into web mutation permission.
-    safe["apply"] = bool(obj["provided"] and obj["preview"] and obj["apply"] and obj["handoff_verified"])
+    known_preview = obj["reason_code"] in {"ready", "handoff_unverified"}
+    safe["preview"] = bool(obj["provided"] and obj["preview"] and known_preview)
+    # Contradictory readiness bits never authorize a mutation or claim verified handoff.
+    safe["handoff_verified"] = bool(obj["provided"] and obj["handoff_verified"] and obj["reason_code"] == "ready")
+    safe["apply"] = bool(safe["preview"] and obj["apply"] and safe["handoff_verified"])
     safe["rollback"] = bool(safe["apply"] and obj["rollback"])
-    safe["preview"] = bool(obj["provided"] and obj["preview"])
-    if obj["provided"] and obj["preview"] and not obj["handoff_verified"] and obj["reason_code"] == "ready":
+    if obj["provided"] and obj["preview"] and not safe["handoff_verified"] and obj["reason_code"] == "ready":
         safe["reason_code"] = "handoff_unverified"
     return safe
 
@@ -330,7 +333,10 @@ class ManagedControllerBridge:
         result = self._exchange(op, payload)
         try:
             if op in {"preview", "rollback_preview"}:
-                return preview_result(result)
+                safe_preview = preview_result(result)
+                if op == "preview" and safe_preview["plan"] != payload["plan"]:
+                    raise ValueError("Preview does not match submitted normalized plan")
+                return safe_preview
             safe = current_result(result)
             if op in MUTATIONS:
                 if (safe["plan"] != payload["plan"] or safe["revision"] not in {payload["revision"], payload["revision"] + 1}
