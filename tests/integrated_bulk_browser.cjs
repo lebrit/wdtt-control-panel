@@ -137,14 +137,14 @@ async function run(){
   await remote.waitForFunction(()=>typeof window.__testAttachedRequest==="function");assert.equal(await remote.evaluate(()=>window.isSecureContext),false);
   await remote.waitForFunction(()=>document.querySelector("#mode-pending p").textContent.includes("HTTPS"));
   const blocked=await remote.evaluate(async()=>{
-    const calls=[["capabilities"],["overview"],["users"],["telemetry"],["users/profile",{id:"a".repeat(64)}],["sidecar/preview",{mode:"standalone"}],["users/create",{days:30},{startMono:performance.now()}]];
+    const calls=[["capabilities"],["overview"],["users"],["telemetry"],["users/profile",{id:"a".repeat(64)}],["sidecar/preview",{mode:"standalone"}],["users/create",{days:30},{startMono:performance.now()}],["managed/capabilities",undefined,null,12000],["managed/current",undefined,null,12000],["managed/preview",{plan:{default:"direct",rules:[]}},null,12000],["managed/rollback-preview",undefined,null,12000],["managed/apply",{approve:true},null,45000],["managed/rollback",{approve:true},null,45000]];
     return Promise.all(calls.map(async args=>{try{await window.__testAttachedRequest(...args);return false}catch(e){return e.message==="Untrusted attached origin"}}));
   });
   assert(blocked.every(Boolean));assert.deepEqual(remoteApiRequests,[]);assert.deepEqual(await service.counts(),afterRedirect);await insecure.close();
   await p.click("a[href='#overview']");await p.waitForSelector("#q-telemetry:visible");assert.deepEqual(await p.locator("#q-telemetry-resources b").allTextContents(),["25%","50%","75%"]);
   assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);assert(!(await p.content()).includes("SYNTHETIC-DEMO")&&!(await p.content()).includes("SYNTHETIC-diag-shared"));
   assert.deepEqual(errors,[]);assert.deepEqual(external,[]);
-  console.log("Integrated WSGI+TLS-native bulk and optional telemetry PASS: 10 confirmed synthetic writes, false expiry, missing Date and redirect each pause after one request; remote HTTP blocks all authenticated GET/preview/profile/mutation requests before fetch; no overflow/external/page errors.");
+  console.log("Integrated WSGI+TLS-native bulk and optional telemetry PASS: 10 confirmed synthetic writes, false expiry, missing Date and redirect each pause after one request; remote HTTP blocks all authenticated GET/preview/profile/mutation + managed controller requests before fetch; no overflow/external/page errors.");
   await c.close();
  }finally{if(browser)await browser.close();await service.stop()}
 }

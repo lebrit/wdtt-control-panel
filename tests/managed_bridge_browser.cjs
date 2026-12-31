@@ -23,6 +23,7 @@ async function run(){
   await p.route("**/*",route=>{if(new URL(route.request().url()).origin===service.origin)return route.continue();external.push("blocked");return route.abort()});
   await p.goto(service.origin+"/private/");await p.fill("[name=username]","admin");await p.fill("[name=password]","Panel-password-12345");await Promise.all([p.waitForNavigation(),p.click("button[type=submit]")]);
   await p.waitForSelector("#q-api.q-ok");await p.click('.q-main-nav a[href="#network"]');await p.waitForSelector("#q-managed-preview:enabled");
+  assert(!await p.isVisible("#q-route-plan"),"no duplicate planner with live managed workspace");
   assert.equal(await p.textContent("#q-managed-revision"),"1");assert((await p.textContent("#q-managed-message")).includes("не подтверждена"));
   for(const w of [1440,768,390,360]){
    await p.setViewportSize({width:w,height:900});assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);

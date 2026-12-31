@@ -1970,6 +1970,9 @@
       $("#q-managed-refresh").hidden = !available();
       $("#q-managed-refresh").disabled = busy;
       $("#q-managed-workspace").hidden = !available() || !current;
+      // Do not display two editors for the same network page. The stock pure planner
+      // remains reachable from overview and is the fallback when the controller is unavailable.
+      $("#q-routing-plan-slot").hidden = !!(available() && cap?.provided && cap?.preview && current);
       $("#q-managed-preview").disabled = !previewAllowed();
       $("#q-managed-rollback-preview").disabled = !previewAllowed();
       draft.disabled = busy || !available() || !current;
