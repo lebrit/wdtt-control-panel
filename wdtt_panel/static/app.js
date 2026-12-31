@@ -37,23 +37,48 @@
     renderTheme();
   }
 
+  // Group paths are deliberately allowlisted: unknown fragments never activate a host action.
+  const legacyViewPaths = {dashboard:"overview", users:"users", xray:"network", logs:"diagnostics", system:"system"};
+  const legacyPathTabs = {overview:"dashboard", dashboard:"dashboard", users:"users", devices:"users", profiles:"users",
+    network:"xray", xray:"xray", diagnostics:"logs", logs:"logs", system:"system"};
+  const legacyAnchors = {
+    xray:{runtime:"network-runtime", routing:"xray-managed-editor", warp:"network-warp", geo:"network-geo", profiles:"network-profiles", plan:"network-plan"},
+    logs:{metrics:"diagnostics-metrics", logs:"diagnostics-logs", events:"diagnostics-events"},
+    system:{service:"system-service", backups:"system-backups", update:"system-update", settings:"system-settings", certificate:"system-certificate"}
+  };
   function activateTab(tabName, persist = true) {
     const button = $$(".nav-item").find((item) => item.dataset.tab === tabName) || $(".nav-item");
     const name = button.dataset.tab;
-    $$(".nav-item").forEach((item) => item.classList.toggle("active", item === button));
+    $$(".nav-item").forEach((item) => {
+      item.classList.toggle("active",item === button);
+      if (item === button) item.setAttribute("aria-current","page"); else item.removeAttribute("aria-current");
+    });
     $$(".tab").forEach((tab) => tab.classList.toggle("active", tab.id === `tab-${name}`));
     $("#page-title").textContent = button.textContent;
     if (persist) {
       try { localStorage.setItem("wdtt-active-tab", name); }
       catch (_) { /* Browser storage can be disabled. */ }
     }
-    if (name === "logs") loadLogs();
+    if (name === "logs") { loadLogs(); loadAudit(); }
     if (name === "xray") Promise.all([loadXray(), loadWarp(), loadCascadeRouting()]);
-    if (name === "system") { loadBackups(); loadBackupSchedule(); loadAudit(); loadPanelVersion(); loadTelegramSettings(); loadCleanupSettings(); }
+    if (name === "system") { loadBackups(); loadBackupSchedule(); loadPanelVersion(); loadTelegramSettings(); loadCleanupSettings(); }
   }
 
+  function routeLegacy(persist = true) {
+    const [group,sub] = location.hash.slice(1).split("/");
+    const tabName = Object.hasOwn(legacyPathTabs,group) ? legacyPathTabs[group] : "dashboard";
+    const current = $(".nav-item.active")?.dataset.tab;
+    if (current !== tabName || !persist) activateTab(tabName,persist);
+    const anchor = Object.hasOwn(legacyAnchors[tabName] || {},sub) ? legacyAnchors[tabName][sub] : null;
+    $$(".section-jumps a").forEach(a => {
+      if (a.hash === location.hash) a.setAttribute("aria-current","location"); else a.removeAttribute("aria-current");
+    });
+    if (anchor) requestAnimationFrame(() => document.getElementById(anchor)?.scrollIntoView({block:"start"}));
+    else if (current !== tabName) window.scrollTo({top:0});
+  }
   function restoreActiveTab() {
-    let tabName = "overview";
+    if (location.hash) { routeLegacy(false); return; }
+    let tabName = "dashboard";
     try { tabName = localStorage.getItem("wdtt-active-tab") || tabName; }
     catch (_) { /* Browser storage can be disabled. */ }
     activateTab(tabName, false);
@@ -313,7 +338,7 @@
   }
 
   function healthRow(label, ok, value) {
-    return `<div class="health-item"><span><i class="status-dot ${ok ? "ok" : "bad"}"></i>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`;
+    return `<div class="health-item"><span><i class="status-dot ${ok === true ? "ok" : ok === false ? "bad" : ""}"></i>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`;
   }
 
   async function loadOverview() {
@@ -321,30 +346,47 @@
     state.overview = overview;
     const service = overview.service || {};
     const stats = overview.stats || {};
-    const active = Boolean(service.active);
-    $("#service-label").textContent = active ? "Сервис работает" : "Сервис остановлен";
-    $("#service-detail").textContent = active ? `NAT: ${stats.nat || "определяется"} · uptime ${stats.uptime || "0м"}` : "Активные туннели недоступны";
-    $("#service-dot").className = `status-dot large ${active ? "ok" : "bad"}`;
-    $("#sidebar-dot").className = `status-dot ${active ? "ok" : "bad"}`;
-    $("#sidebar-status").textContent = active ? "WDTT активен" : "WDTT остановлен";
-    $("#active-conns").textContent = stats.active ?? 0;
-    $("#total-conns").textContent = `${stats.total ?? 0} всего`;
-    $("#user-count").textContent = overview.users ?? 0;
-    $("#device-count").textContent = `${overview.devices ?? 0} устройств · онлайн: ${overview.online_devices ?? 0}`;
-    const up = Number(stats.up_gb || 0), down = Number(stats.down_gb || 0);
-    $("#traffic-total").textContent = `${(up + down).toFixed(2)} GB`;
-    $("#traffic-split").textContent = `↑${up.toFixed(2)} / ↓${down.toFixed(2)}`;
+    const active = service.active === true, stopped = service.active === false;
+    const num = value => (typeof value === "number" || (typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value))) &&
+      Number.isFinite(Number(value)) && Number(value) >= 0 ? Number(value) : null;
+    const show = value => num(value) ?? "—";
+    const metric = value => num(value) != null && num(value) <= 100 ? num(value).toFixed(1)+"%" : "Нет данных";
+    const usage = (used,total) => num(used) != null && num(total) != null ? formatBytes(num(used))+" / "+formatBytes(num(total)) : "Нет данных";
+    const statusClass = active ? "ok" : stopped ? "bad" : "";
+    const serviceText = active ? "Сервис работает" : stopped ? "Сервис остановлен" : "Нет данных о службе";
+    $("#service-label").textContent = serviceText;
+    $("#service-detail").textContent = active ? [stats.nat ? "NAT: "+stats.nat : "NAT: нет данных",stats.uptime ? "uptime "+stats.uptime : ""].filter(Boolean).join(" · ") :
+      stopped ? "Активные туннели недоступны" : "Состояние не подтверждено";
+    $("#service-dot").className = "status-dot large "+statusClass;
+    $("#sidebar-dot").className = "status-dot "+statusClass;
+    $("#sidebar-status").textContent = active ? "WDTT активен" : stopped ? "WDTT остановлен" : "Нет данных";
+    $("#active-conns").textContent = show(stats.active);
+    $("#total-conns").textContent = show(stats.total)+" всего";
+    $("#user-count").textContent = show(overview.users);
+    $("#device-count").textContent = show(overview.devices)+" устройств · онлайн: "+show(overview.online_devices);
+    const up = num(stats.up_gb), down = num(stats.down_gb);
+    $("#traffic-total").textContent = up != null && down != null ? (up+down).toFixed(2)+" GB" : "Нет данных";
+    $("#traffic-split").textContent = up != null && down != null ? "↑"+up.toFixed(2)+" / ↓"+down.toFixed(2) : "Нет данных";
     const system = overview.system || {}, memory = system.memory || {}, disk = overview.disk || {};
-    $("#cpu-load").textContent = `${Number(system.cpu_percent || 0).toFixed(1)}%`;
-    $("#system-load").textContent = `load ${Number((system.load_average || [0])[0]).toFixed(2)}`;
-    $("#memory-load").textContent = `${Number(memory.percent || 0).toFixed(1)}%`;
-    $("#memory-detail").textContent = `${formatBytes(memory.used)} / ${formatBytes(memory.total)}`;
-    $("#disk-load").textContent = `${Number(disk.percent || 0).toFixed(1)}%`;
-    $("#disk-detail").textContent = `${formatBytes(disk.used)} / ${formatBytes(disk.total)}`;
+    $("#cpu-load").textContent = metric(system.cpu_percent);
+    $("#system-load").textContent = num(system.load_average?.[0]) != null ? "load "+num(system.load_average[0]).toFixed(2) : "Нет данных";
+    $("#memory-load").textContent = metric(memory.percent);
+    $("#memory-detail").textContent = usage(memory.used,memory.total);
+    $("#disk-load").textContent = metric(disk.percent);
+    $("#disk-detail").textContent = usage(disk.used,disk.total);
+    // These are observations from the same existing GET, never inferred from the current view.
+    $("#diagnostic-cpu").textContent = metric(system.cpu_percent);
+    $("#diagnostic-memory").textContent = metric(memory.percent);
+    $("#diagnostic-disk").textContent = metric(disk.percent);
+    $("#diagnostic-service").textContent = serviceText;
+    $("#diagnostic-time").textContent = "Получено в "+new Date().toLocaleTimeString("ru-RU");
+    const unit = typeof service.exists === "boolean" ? service.exists : null;
+    const binary = typeof service.binary === "boolean" ? service.binary : null;
+    const forwarding = ["0","1"].includes(String(service.ip_forward)) ? String(service.ip_forward) === "1" : null;
     $("#health-list").innerHTML = [
-      healthRow("systemd unit", service.exists, service.exists ? "найден" : "не найден"),
-      healthRow("wdtt-server", service.binary, service.binary ? "установлен" : "отсутствует"),
-      healthRow("IPv4 forwarding", String(service.ip_forward) === "1", String(service.ip_forward) === "1" ? "включен" : "выключен"),
+      healthRow("systemd unit",unit,unit === true ? "найден" : unit === false ? "не найден" : "Нет данных"),
+      healthRow("wdtt-server",binary,binary === true ? "установлен" : binary === false ? "отсутствует" : "Нет данных"),
+      healthRow("IPv4 forwarding",forwarding,forwarding === true ? "включен" : forwarding === false ? "выключен" : "Нет данных"),
     ].join("");
     renderCertificate(overview.certificate || {});
     await loadHistory();
@@ -1545,7 +1587,11 @@
   }
 
   function bindEvents() {
-    $$(".nav-item").forEach((button) => button.addEventListener("click", () => activateTab(button.dataset.tab)));
+    $$(".nav-item").forEach((button) => button.addEventListener("click", () => {
+      const hash = "#"+legacyViewPaths[button.dataset.tab];
+      if (location.hash === hash) routeLegacy(); else location.hash = hash;
+    }));
+    window.addEventListener("hashchange",() => routeLegacy());
     $("#sidebar-toggle").addEventListener("click", () => {
       document.body.classList.toggle("sidebar-collapsed");
       try { localStorage.setItem("wdtt-sidebar-collapsed", document.body.classList.contains("sidebar-collapsed") ? "1" : "0"); }
@@ -1891,6 +1937,7 @@
       button.innerHTML = icon(light ? "moon" : "sun");
       button.title = light ? "Тёмная тема" : "Светлая тема";
       button.setAttribute("aria-label", button.title);
+      button.setAttribute("aria-pressed",String(light));
     }
     let light = false;
     try { light = localStorage.getItem("wdtt-theme") === "light"; } catch (_) {}
@@ -1916,7 +1963,15 @@
     const selected = new Set();
     const opaqueId = id => typeof id === "string" && /^[0-9a-f]{64}$/.test(id);
     const modal = $("#q-modal"), content = $("#q-content"), message = $("#q-message");
-    const directory = () => location.hash === "#users";
+    const attachedViewNames = {overview:"Обзор сети", users:"Пользователи и устройства", network:"Сеть и маршруты", diagnostics:"Диагностика", system:"Система"};
+    const attachedAliases = {users:"users",devices:"users",profiles:"users",network:"network",xray:"network",routing:"network",
+      diagnostics:"diagnostics",logs:"diagnostics",metrics:"diagnostics",system:"system",settings:"system",backup:"system",overview:"overview"};
+    const activeView = () => {
+      const key = location.hash.slice(1).split("/")[0];
+      return Object.hasOwn(attachedAliases,key) ? attachedAliases[key] : "overview";
+    };
+    const directory = () => activeView() === "users";
+    const overviewPage = () => activeView() === "overview";
     const can = action => capabilities.users?.[action] === true;
     const count = n => Number.isSafeInteger(n) && n >= 0;
     const label = user => user.label || "Без имени";
@@ -2013,6 +2068,7 @@
       const view = telemetryView, now = estimatedServerTime();
       const section = $("#q-telemetry"), placeholder = $("#q-network-placeholder");
       section.hidden = !telemetryEnabled;
+      $("#q-diagnostics-notice").hidden = telemetryEnabled;
       if (placeholder) {
         placeholder.hidden = telemetryEnabled;
         placeholder.parentElement.classList.toggle("q-grid--telemetry",telemetryEnabled);
@@ -2220,15 +2276,35 @@
       });
     }
 
+    function syncPageControls() {
+      const canPreview = managementFresh() && capabilities.routing?.preview === true;
+      $("#q-routing-plan-card").hidden = !canPreview;
+      $("#q-network-availability").textContent = canPreview ? "Доступно: проверить черновик отдельной маршрутизации." :
+        paused ? "API недоступен или данные устарели. Обновите состояние." :
+        loaded ? "Черновик маршрутов не предоставляется этим API." : "Проверяем доступность черновика маршрутов…";
+      $("#q-create").hidden = !(overviewPage() || directory()) || !managementAllows("create") || remainingCapacity() < 1;
+    }
     function route() {
       close();
-      $("#q-dashboard").hidden = $("#q-preview").hidden = directory();
+      const page = activeView();
+      $("#q-dashboard").hidden = !(page === "overview" || page === "diagnostics");
+      $(".q-metrics").hidden = page !== "overview";
+      $("#q-overview-links").hidden = page !== "overview";
+      $("#q-diagnostics-context").hidden = page !== "diagnostics";
+      $("#q-network-page").hidden = page !== "network";
+      $("#q-system-page").hidden = page !== "system";
+      $("#q-directory").hidden = !(page === "overview" || page === "users");
+      $("#q-preview").hidden = !overviewPage();
+      $("#q-access-intro").hidden = !directory();
       $("#q-filters").hidden = !directory();
-      $("#q-title").textContent = directory() ? "Пользователи" : "Обзор сети";
-      $$(".q-bar a").forEach(link => {
-        if (link.hash === (directory() ? "#users" : "#overview")) link.setAttribute("aria-current","page");
+      $(page === "network" ? "#q-routing-plan-slot" : "#q-routing-plan-home").append($("#q-routing-plan-card"));
+      if (page === "diagnostics") $("#q-routing-plan-home").hidden = true; else $("#q-routing-plan-home").hidden = false;
+      $("#q-title").textContent = attachedViewNames[page];
+      $$(".q-main-nav a").forEach(link => {
+        if (link.hash === "#"+page) link.setAttribute("aria-current","page");
         else link.removeAttribute("aria-current");
       });
+      syncPageControls();
       list();
     }
 
@@ -2280,6 +2356,7 @@
       $("#q-active").textContent = $("#q-limit").textContent = "";
       $("#q-create").hidden = true;
       $("#q-routing-plan-card").hidden = true;
+      $("#q-network-availability").textContent = "API недоступен или данные устарели. Обновите состояние.";
       users = [];
       selected.clear();
       passwordLimit = null;
@@ -2339,8 +2416,7 @@
         $("#q-devices").textContent = count(overview.devices) ? overview.devices : "—";
         $("#q-active").textContent = count(overview.active_devices) ? `Активных устройств · ${overview.active_devices}` : "Активность неизвестна";
         $("#q-sync").textContent = `Обновлено в ${new Date().toLocaleTimeString("ru-RU")} · каждые 30 с`;
-        $("#q-create").hidden = !managementAllows("create") || remainingCapacity() < 1;
-        $("#q-routing-plan-card").hidden = !(managementFresh() && capabilities.routing?.preview === true);
+        syncPageControls();
         $("#q-error").hidden = true;
         chart();
         list();

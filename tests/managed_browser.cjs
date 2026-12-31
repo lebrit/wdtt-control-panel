@@ -38,7 +38,7 @@ async function run(){
  const service=await fixture();let browser;
  try{
   browser=await chromium.launch(launch);
-  for(const width of [1440,390,360]){
+  for(const width of [1440,768,390,360]){
    const context=await browser.newContext({viewport:{width,height:900}}),page=await context.newPage(),apiPosts=[],errors=[],external=[];
    page.setDefaultTimeout(15000);page.on("pageerror",error=>errors.push(error.name));
    page.on("request",r=>{if(r.method()==="POST"&&new URL(r.url()).pathname.includes("/api/"))apiPosts.push(new URL(r.url()).pathname)});
@@ -46,8 +46,15 @@ async function run(){
    await page.goto(service.origin+"/private-panel-path/");
    await page.fill("[name=username]","admin");await page.fill("[name=password]","Panel-password-12345");
    await Promise.all([page.waitForNavigation(),page.click("button[type=submit]")]);
-   await page.waitForSelector("#service-dot.ok");await page.click("[data-tab=xray]");
-   await page.waitForSelector("#tab-xray.active");await settle(page);
+   await page.waitForSelector("#service-dot.ok");
+   assert.equal(await page.locator(".legacy-main-nav .nav-item").count(),5);
+   assert.equal(await page.locator(".legacy-main-nav [aria-current=page]").getAttribute("data-tab"),"dashboard");
+   await page.waitForLoadState("networkidle");
+   if(process.env.WDTT_SCREENSHOT_DIR && [1440,390].includes(width)) await page.screenshot({path:path.join(process.env.WDTT_SCREENSHOT_DIR,"standalone-overview-"+width+".png"),fullPage:true,animations:"disabled"});
+   await page.locator('.legacy-quick-links a[href="#network/routing"]').click();await page.waitForSelector("#tab-xray.active");
+   assert.equal(await page.locator(".legacy-main-nav [aria-current=page]").getAttribute("data-tab"),"xray");
+   assert.equal(await page.locator(".section-jumps [aria-current=location]").getAttribute("href"),"#network/routing");
+   await settle(page);
    const preview=page.locator("#managed-plan-preview");
    const plan={version:1,mode:"standalone",listen_port:17890,default:"direct",egress:[{name:"edge-a",kind:"socks",port:18001},{name:"cloud",kind:"warp",port:40000}],rules:[{egress:"edge-a",domains:["example.org"],cidrs:["203.0.113.0/24"]},{egress:"cloud",domains:["example.net"]}]};
    await page.fill("#managed-plan-json",JSON.stringify(plan));await preview.scrollIntoViewIfNeeded();
@@ -93,8 +100,23 @@ async function run(){
    assert.deepEqual(apiPosts.slice(2).map(p=>p.split("/api/").at(-1)),["xray/routes/preview","xray/save","xray/routes/preview","xray/geofiles/settings"]);
    await settle(page);
    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,"horizontal overflow "+width);
+   if(process.env.WDTT_SCREENSHOT_DIR && [1440,390].includes(width)) await page.screenshot({path:path.join(process.env.WDTT_SCREENSHOT_DIR,"standalone-network-"+width+".png"),fullPage:true,animations:"disabled"});
+   const beforeNav=apiPosts.length;
+   await page.locator(".legacy-main-nav [data-tab=logs]").focus();await page.keyboard.press("Enter");
+   await page.waitForSelector("#tab-logs.active");assert.equal(await page.textContent("#diagnostic-cpu"),"18.4%");
+   await page.locator('a[href="#diagnostics/events"]').click();await page.waitForSelector("#diagnostics-events");
+   assert.equal(await page.locator(".legacy-main-nav [aria-current=page]").getAttribute("data-tab"),"logs");
+   await page.locator(".legacy-main-nav [data-tab=system]").click();await page.waitForSelector("#tab-system.active");
+   await page.locator('#tab-system a[href="#system/backups"]').click();await page.waitForSelector("#system-backups");
+   assert(await page.isVisible("#create-full-backup"));
+   await page.locator("#theme-toggle").click();assert(await page.locator("body").evaluate(b=>b.classList.contains("light-theme")));
+   await settle(page);assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,"light overflow "+width);
+   await page.evaluate(()=>location.hash="network/geo");await page.waitForSelector("#tab-xray.active");
+   assert(await page.isVisible("#network-geo"));await page.waitForLoadState("networkidle");
+   assert.equal(apiPosts.length,beforeNav,"navigation cannot dispatch host mutations");
+   if(process.env.WDTT_SCREENSHOT_DIR && [1440,390].includes(width)) await page.screenshot({path:path.join(process.env.WDTT_SCREENSHOT_DIR,"standalone-network-light-"+width+".png"),fullPage:true,animations:"disabled"});
    assert.deepEqual(errors,[]);assert.deepEqual(external,[]);
-   console.log("Integrated legacy WSGI route-plan preview PASS",width,"no host/helper mutations");
+   console.log("Integrated legacy WSGI route-plan and grouped navigation PASS",width,"no host/helper mutations");
    await context.close();
   }
  }finally{if(browser)await browser.close();await service.stop()}

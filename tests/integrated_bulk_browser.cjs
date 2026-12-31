@@ -34,6 +34,28 @@ async function run(){
   await p.goto(service.origin+"/private/");await p.fill("[name=username]","admin");await p.fill("[name=password]","Panel-password-12345");await Promise.all([p.waitForNavigation(),p.click("button[type=submit]")]);
   await p.waitForFunction(()=>document.querySelector("#q-count")?.textContent?.trim()==="3");
   await p.waitForSelector("#q-telemetry:visible");assert.deepEqual(await p.locator("#q-telemetry-resources b").allTextContents(),["25%","50%","75%"]);
+  // Actual WSGI attached capability groups, no fabricated host controls.
+  assert.equal(await p.locator(".q-main-nav a").count(),5);
+  for(const width of [1440,768,390,360]){
+    await p.setViewportSize({width,height:900});
+    assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+    if(process.env.WDTT_SCREENSHOT_DIR && [1440,390].includes(width)) await p.screenshot({path:path.join(process.env.WDTT_SCREENSHOT_DIR,"attached-overview-"+width+".png"),fullPage:true,animations:"disabled"});
+    await p.locator('.q-quick-links a[href="#network"]').click();await p.waitForSelector("#q-network-page");
+    assert(await p.isVisible("#q-route-plan"));assert(!await p.isVisible("#q-create"));
+    assert.equal(await p.locator(".q-main-nav [aria-current=page]").getAttribute("href"),"#network");
+    if(process.env.WDTT_SCREENSHOT_DIR && [1440,390].includes(width)) await p.screenshot({path:path.join(process.env.WDTT_SCREENSHOT_DIR,"attached-network-"+width+".png"),fullPage:true,animations:"disabled"});
+    await p.locator('.q-main-nav a[href="#diagnostics"]').click();await p.waitForSelector("#q-telemetry:visible");
+    assert(!await p.isVisible(".q-metrics"));assert(!await p.isVisible("#q-diagnostics-notice"));
+    await p.locator('.q-main-nav a[href="#system"]').click();await p.waitForSelector("#q-system-page");
+    assert.equal(await p.locator("#q-system-page button").count(),0);
+    await p.locator("#q-theme").click();assert.equal(await p.locator("#q-theme").getAttribute("aria-pressed"),"true");
+    assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+    if(process.env.WDTT_SCREENSHOT_DIR && [1440,390].includes(width)) await p.screenshot({path:path.join(process.env.WDTT_SCREENSHOT_DIR,"attached-system-light-"+width+".png"),fullPage:true,animations:"disabled"});
+    await p.locator("#q-theme").click();
+    await p.locator('.q-main-nav a[href="#overview"]').click();await p.waitForSelector(".q-metrics");
+  }
+  assert.equal((await service.counts()).operations.length,0);
+  await p.setViewportSize({width:390,height:844});
   // The actual attached preview stays visible alongside real telemetry and never calls the native admin.
   assert(await p.isVisible("#q-route-plan"));const nativeBefore=await service.counts();
   await p.click("#q-route-plan");await p.click("#q-route-check");await p.waitForFunction(()=>document.querySelector("#q-route-result").textContent.includes('"apply_available": false'));

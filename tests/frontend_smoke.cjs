@@ -218,6 +218,33 @@ async function run(){
       assert.equal(await page.locator(".q-line").count(),5);
       assert(!requests.some(r=>r.name.endsWith("/profile")));
       for(const width of [1440,768,390,360]) await shot("overview",width);
+      assert.equal(await page.locator(".q-main-nav a").count(),5);
+      assert.equal(await page.locator(".q-main-nav [aria-current=page]").getAttribute("href"),"#overview");
+      const actionCountAtNav=requests.filter(r=>r.post).length;
+      // Every group maps to a real view or honest capability context, not a host action.
+      for(const width of [1440,768,390,360]){
+        await page.setViewportSize({width,height:900});
+        for(const [key,selector] of [["users","#q-directory"],["network","#q-network-page"],["diagnostics","#q-diagnostics-context"],["system","#q-system-page"],["overview","#q-dashboard"]]){
+          await page.locator('.q-main-nav a[href="#'+key+'"]').click();
+          await page.waitForSelector(selector);await check(width);
+          assert.equal(await page.locator(".q-main-nav [aria-current=page]").getAttribute("href"),"#"+key);
+        }
+      }
+      await page.locator('.q-metrics .nav-card-link[href="#users"]').first().click();await page.waitForSelector("#q-filters");
+      await page.locator('.q-main-nav a[href="#network"]').focus();await page.keyboard.press("Enter");
+      await page.waitForSelector("#q-network-page");
+      assert(await page.isVisible("#q-route-plan"));assert(!await page.isVisible("#q-create"));
+      assert(!await page.isVisible("#q-directory"));
+      await page.evaluate(()=>document.dispatchEvent(new Event("visibilitychange")));
+      await page.waitForSelector("#q-refresh:enabled");await page.waitForLoadState("networkidle");
+      assert(await page.isVisible("#q-network-page"));
+      await page.evaluate(()=>location.hash="profiles");await page.waitForSelector("#q-filters");
+      await page.evaluate(()=>location.hash="diagnostics/metrics");await page.waitForSelector("#q-diagnostics-context");
+      assert(await page.isVisible("#q-diagnostics-notice"));
+      await page.locator('.q-main-nav a[href="#system"]').click();await page.waitForSelector("#q-system-page");
+      assert.equal(await page.locator("#q-system-page button").count(),0);
+      assert.equal(requests.filter(r=>r.post).length,actionCountAtNav);
+      await page.locator('.q-main-nav a[href="#overview"]').click();await page.waitForSelector(".q-metrics");
       await page.click("#q-theme");
       await shot("light",1440);
       await page.click("a[href='#users']");
@@ -585,6 +612,9 @@ async function run(){
       assert(requests.every(r=>r.name.startsWith("attached/")));
       mode="legacy";
       await page.reload();
+      // A shared #users URL deliberately remains valid when switching the fixture mode.
+      await page.waitForSelector("#tab-users.active");
+      await page.click("[data-tab=dashboard]");
       await page.waitForSelector("#service-dot.ok");
       await verifyAndroidLink();
       await page.click("[data-tab=users]");
