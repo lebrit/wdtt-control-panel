@@ -2119,16 +2119,18 @@
       let receivedOverview = false;
       try {
         const overview = await attachedRequest("overview");
-        receivedOverview = true;
+        const rights = overview.deployment?.capabilities;
+        if (overview.deployment?.mode !== "attached" || !rights || typeof rights !== "object" || Array.isArray(rights) ||
+            !rights.users || typeof rights.users !== "object" || Array.isArray(rights.users)) throw new Error("Unconfirmed capabilities");
+        // Valid attached mode may have a failed native API and independent local telemetry.
+        // Do not display or keep polling observations from a malformed deployment envelope.
         renderTelemetry(overview.telemetry);
+        receivedOverview = true;
         if (overview.admin_api_reachable !== true) {
           pause(connectionError(overview.admin_api_error_code),
             overview.admin_api_reachable === false ? "API недоступен" : "Нет данных");
           return;
         }
-        const rights = overview.deployment?.capabilities;
-        if (overview.deployment?.mode !== "attached" || !rights || typeof rights !== "object" || Array.isArray(rights) ||
-            !rights.users || typeof rights.users !== "object" || Array.isArray(rights.users)) throw new Error("Unconfirmed capabilities");
         const result = rights.users.list === true ? await attachedRequest("users") : null;
         if (result && (result.mode !== "attached" || !Array.isArray(result.users) ||
             result.users.some(user => !user || !opaqueId(user.id) || (user.label != null && typeof user.label !== "string")) ||
@@ -2151,7 +2153,7 @@
         chart();
         list();
       } catch (error) {
-        if (!receivedOverview) renderTelemetry(null);
+        if (!receivedOverview) { telemetryPaused = true; renderTelemetry(null); }
         pause(connectionError(error.code));
       } finally { $("#q-refresh").disabled = false; }
     }

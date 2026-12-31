@@ -100,6 +100,25 @@ async function run(){
       await page.setViewportSize({width,height:900});
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,"horizontal overflow "+width);
     }
+    // A malformed current deployment cannot report confirmed observations or retain polling rights.
+    await page.route("**/attached/overview",async route=>{
+      const response=await route.fetch(), data=await response.json();
+      data.result.deployment.mode="legacy";
+      await route.fulfill({response,json:data});
+    },{times:1});
+    await page.click("#q-refresh");
+    await page.waitForSelector("#q-error");
+    assert.equal(await page.locator("#q-telemetry-state").textContent(),"Нет данных");
+    assert.deepEqual(await page.locator("#q-telemetry-resources b").allTextContents(),["Нет данных","Нет данных","Нет данных"]);
+    assert(!await page.locator("#q-create").isVisible());
+    const blockedReads=routes.filter(r=>r.path.includes("/api/")).length;
+    await page.evaluate(()=>document.dispatchEvent(new Event("visibilitychange")));
+    await page.waitForLoadState("networkidle");
+    assert.equal(routes.filter(r=>r.path.includes("/api/")).length,blockedReads,"malformed envelope pauses independent polling");
+    await page.click("#q-refresh");
+    await page.waitForSelector("#q-api.q-ok");
+    assert.equal(await page.locator("#q-telemetry-state").textContent(),"Снимок получен");
+
     await service.command("stale");
     await page.click("#q-refresh");
     await page.waitForFunction(()=>document.querySelector("#q-telemetry-state").textContent==="Снимок устарел");
@@ -127,7 +146,7 @@ async function run(){
     await context.close();
     console.log(JSON.stringify({passed:true,stock_unchanged:true,real_wsgi_fixture:true,
       viewports:[1440,390,360],host_metrics:true,selector_fallback:true,stale_nulls:true,
-      native_failure_independent_poll:true,api_mutations:0,external_requests:0,page_errors:0}));
+      native_failure_independent_poll:true,malformed_envelope_fail_closed:true,api_mutations:0,external_requests:0,page_errors:0}));
   }finally{if(service)await service.stop();await browser.close()}
 }
 run().catch(error=>{console.error(error.message);process.exitCode=1});
