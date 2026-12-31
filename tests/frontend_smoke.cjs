@@ -113,7 +113,9 @@ async function run(){
     const page=await browser.newPage({locale:"ru-RU",timezoneId:"UTC",viewport:{width:1440,height:1000}});
     page.setDefaultTimeout(4500);
     page.on("pageerror", e=>errors.push(e.message));
+    let expectedBulkFailure=false;
     page.on("console",m=>{
+      if(expectedBulkFailure && m.location().url.endsWith("/attached/users/delete") && m.text().includes("502")) return;
       if(mode==="conflict" && m.location().url.endsWith("/attached/capabilities") && m.text().includes("409")) {
         console.log("Expected simulated 409, verify no legacy bootstrap");return;
       }
@@ -186,6 +188,99 @@ async function run(){
       await page.click("a[href='#users']");
       await page.waitForSelector("#q-search");
       for(const width of [1440,768,390,360]) await shot("users",width);
+      // Sort only known telemetry: missing data is always last, never coerced to 0.
+      assert(await page.locator('#q-sort option[disabled]').textContent().then(x=>x.includes("Последний онлайн")));
+      await page.selectOption("#q-sort","rx");
+      await page.selectOption("#q-order","asc");
+      assert((await page.locator(".q-row").first().textContent()).includes("Demo archive"));
+      await page.selectOption("#q-order","desc");
+      assert((await page.locator(".q-row").first().textContent()).includes("Demo phone A"));
+      const priorDown=users[0].down_bytes;
+      users[0].down_bytes=null;
+      await page.click("#q-refresh");
+      await page.waitForSelector("#q-refresh:enabled");
+      assert((await page.locator(".q-row").last().textContent()).includes("Demo phone A"));
+      await page.selectOption("#q-order","asc");
+      assert((await page.locator(".q-row").last().textContent()).includes("Demo phone A"));
+      users[0].down_bytes=priorDown;
+      await page.click("#q-refresh");
+      await page.waitForSelector("#q-refresh:enabled");
+      await page.selectOption("#q-sort","name");
+      await page.selectOption("#q-order","asc");
+      const confirmedPosts=()=>requests.filter(r=>r.post);
+      const waitBatch=async n=>{
+        await page.waitForFunction(n=>document.querySelector("#q-bulk-result").textContent.includes("подтверждено "+n+" из "+n),n);
+        await page.waitForSelector("#q-refresh:enabled");
+      };
+      await page.fill("#q-search","demo phone");
+      await page.check("#q-select-all");
+      assert.equal(await page.textContent("#q-selected"),"Выбрано 2");
+      await page.selectOption("#q-bulk-action","deactivate");
+      const deactivateBefore=confirmedPosts().length;
+      page.once("dialog",d=>d.accept());
+      await page.click("#q-bulk-apply");
+      await waitBatch(2);
+      assert.deepEqual(confirmedPosts().slice(deactivateBefore).map(r=>r.name),["attached/users/deactivate","attached/users/deactivate"]);
+      assert.deepEqual(new Set(confirmedPosts().slice(deactivateBefore).map(r=>r.body.id)),new Set([users[0].id,users[2].id]));
+      // Bulk unbind enumerates the exact opaque device IDs; no wildcard or bind action.
+      await page.check("#q-select-all");
+      await page.selectOption("#q-bulk-action","unbind_device");
+      const unbindBefore=confirmedPosts().length;
+      page.once("dialog",d=>d.accept());
+      await page.click("#q-bulk-apply");
+      await waitBatch(4);
+      assert.deepEqual(confirmedPosts().slice(unbindBefore).map(r=>r.name),Array(4).fill("attached/users/unbind-device"));
+      const unbound=confirmedPosts().slice(unbindBefore).map(r=>[r.body.id,r.body.device_id].join(":"));
+      assert.deepEqual(new Set(unbound),new Set([users[0],users[2]].flatMap(u=>u.device_ids.map(id=>[u.id,id].join(":")))));
+      // Filtering hides selected rows and clears their selection.
+      await page.check("#q-select-all");
+      await page.fill("#q-search","demo archive");
+      assert.equal(await page.textContent("#q-selected"),"Выбрано 0");
+      await page.check("#q-select-all");
+      await page.selectOption("#q-bulk-action","activate");
+      const activateBefore=confirmedPosts().length;
+      page.once("dialog",d=>d.accept());
+      await page.click("#q-bulk-apply");
+      await waitBatch(1);
+      assert.deepEqual(confirmedPosts().slice(activateBefore),[{name:"attached/users/activate",post:true,body:{id:users[5].id}}]);
+      // Bulk creation has exact stock capacity and per-user settings; no hidden retry.
+      await page.fill("#q-search","");
+      await page.click("#q-bulk-create");
+      assert.equal(await page.getAttribute("[name=quantity]","max"),"4");
+      await page.fill("[name=prefix]","Demo batch");
+      await page.fill("[name=quantity]","2");
+      await page.fill("[name=days]","7");
+      await page.fill("[name=max_devices]","2");
+      const createBefore=confirmedPosts().length;
+      page.once("dialog",d=>d.accept());
+      await page.click("#q-content form button");
+      await waitBatch(2);
+      assert.deepEqual(confirmedPosts().slice(createBefore),[1,2].map(n=>({name:"attached/users/create",post:true,body:{label:"Demo batch #"+n,days:7,max_devices:2}})));
+      // Unknown outcome after one committed write: stop the remaining batch, pause, do not replay.
+      await page.check("#q-select-all");
+      await page.selectOption("#q-bulk-action","delete");
+      const deleteBefore=confirmedPosts().length;
+      let attempts=0;
+      expectedBulkFailure=true;
+      await page.route("**/attached/users/delete",async route=>{
+        attempts++;
+        if(attempts===2) await route.fulfill({status:502,json:{ok:false,code:"native_outcome_unknown"}});
+        else await route.continue();
+      },{times:2});
+      page.once("dialog",d=>d.accept());
+      await page.click("#q-bulk-apply");
+      await page.waitForFunction(()=>document.querySelector("#q-bulk-result").textContent.includes("остановлена: подтверждено 1 из 6"));
+      await page.waitForLoadState("networkidle");
+      assert.equal(attempts,2);
+      expectedBulkFailure=false;
+      assert.equal(confirmedPosts().length-deleteBefore,1);
+      assert(!await page.isVisible("#q-create"));
+      assert(await page.isDisabled("#q-bulk-apply"));
+      await page.click("#q-refresh");
+      await page.waitForSelector("#q-api.q-ok",{state:"attached"});
+      await page.waitForSelector("#q-refresh:enabled");
+      assert.equal(confirmedPosts().length-deleteBefore,1);
+      assert.equal(await page.textContent("#q-selected"),"Выбрано 0");
       await page.fill("#q-search","phone a");
       assert.equal(await page.locator(".q-row").count(),1);
       await page.click("[data-export]");
@@ -231,13 +326,13 @@ async function run(){
       for (const [title,key,extra] of [["Отвязать устройство …aaaaaa","unbind-device",{device_id:"a".repeat(64)}],
         ["Отключить доступ","deactivate",{}],["Удалить пользователя","delete",{}]]) {
         await page.click("[data-details]");
-        await page.getByText(title,{exact:true}).click();
+        await page.locator("#q-content").getByRole("button",{name:title,exact:true}).click();
         await posted(key,{id:users[0].id,...extra});
       }
       await page.fill("#q-search","");
       await page.selectOption("#q-filter",{label:"Отключён"});
       await page.click("[data-details]");
-      await page.getByText("Включить доступ",{exact:true}).click();
+      await page.locator("#q-content").getByRole("button",{name:"Включить доступ",exact:true}).click();
       await posted("activate",{id:users[5].id});
       // Ambiguous create must be reconciled, including after closing the dialog.
       const simulate = async (path,json) => page.route("**/attached/"+path,route=>route.fulfill({json}),{times:1});
@@ -283,7 +378,7 @@ async function run(){
       assert.equal(await page.textContent("#q-volume"),"");
       await page.selectOption("#q-filter","");
       await page.locator("[data-details]").first().click();
-      assert.equal(await page.getByText(/Отвязать устройство/).count(),0);
+      assert.equal(await page.locator("#q-content").getByText(/Отвязать устройство/).count(),0);
       await page.keyboard.press("Escape");
       caps.users={list:true};
       caps.metrics={};

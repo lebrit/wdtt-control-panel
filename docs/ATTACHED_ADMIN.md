@@ -13,6 +13,17 @@ capability error (including HTTP 409) does not activate the legacy UI. The attac
 dashboard pauses polling after failure and requires a manual refresh before another
 write with an unknown outcome. Browser forms omit legacy ports.
 
+The attached users view sorts by name, received/sent/total bytes, device count,
+active-device count, expiry and access status, with unknown values last in
+both directions. The stock API exposes neither last-online history nor a
+manual device-bind operation: a device binds when its issued profile first
+connects. Bulk controls keep selection limited to visible rows, explicitly
+confirm each batch, and call only the existing per-user routes sequentially
+(up to 100 operations; bulk creation up to 10 users and remaining reported
+password capacity). They stop at the first error, report the confirmed count,
+and require a manual list refresh before further changes; no automatic replay.
+
+
 ## Configuration
 
 Existing `mode` omitted (or `"legacy"`) retains 0.13.0 behavior and endpoints.

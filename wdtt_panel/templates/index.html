@@ -10,7 +10,7 @@
   <meta name="https-port" content="{{HTTPS_PORT}}">
   <meta name="panel-version" content="{{VERSION}}">
   <title>WDTT Control</title>
-  <link rel="stylesheet" href="{{BASE}}static/app.css?v={{VERSION}}-ui2">
+  <link rel="stylesheet" href="{{BASE}}static/app.css?v={{VERSION}}-ui3">
 </head>
 <body class="login-body">
   <div id="toast" class="toast" role="status" hidden></div>
@@ -93,6 +93,16 @@
         <div id="q-filters" hidden>
           <input type="search" aria-label="Поиск по имени" id="q-search" placeholder="Поиск по имени">
           <select id="q-filter" aria-label="Фильтр доступа"><option value="">Все статусы</option><option>Включён</option><option>Отключён</option><option>Истёк</option></select>
+          <select id="q-sort" aria-label="Сортировка"><option value="name">По имени</option><option value="rx">Получено</option><option value="tx">Отправлено</option><option value="total">Весь трафик</option><option value="devices">Устройства</option><option value="active">Активные устройства</option><option value="expiry">Срок доступа</option><option value="status">Статус доступа</option><option disabled>Последний онлайн — нет данных API</option></select>
+          <select id="q-order" aria-label="Направление сортировки"><option value="asc">По возрастанию</option><option value="desc">По убыванию</option></select>
+        </div>
+        <div id="q-bulk" hidden>
+          <label class="q-bulk-select"><input type="checkbox" id="q-select-all"> Выбрать видимые</label>
+          <span id="q-selected" aria-live="polite">Выбрано 0</span>
+          <select id="q-bulk-action" aria-label="Массовое действие"><option value="">Выберите действие</option><option value="activate">Включить доступ</option><option value="deactivate">Отключить доступ</option><option value="unbind_device">Отвязать устройства</option><option value="delete">Удалить пользователей</option></select>
+          <button type="button" id="q-bulk-apply" disabled>Применить</button>
+          <button type="button" id="q-bulk-create" hidden>Создать несколько</button>
+          <small id="q-bulk-result" role="status"></small>
         </div>
         <div id="q-list"></div>
       </section>
@@ -417,6 +427,6 @@
   </dialog>
 
   </template>
-  <script src="{{BASE}}static/app.js?v={{VERSION}}-ui1" defer></script>
+  <script src="{{BASE}}static/app.js?v={{VERSION}}-ui3" defer></script>
 </body>
 </html>

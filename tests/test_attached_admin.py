@@ -81,6 +81,10 @@ class NativeHandler(BaseHTTPRequestHandler):
             if len(records) >= 10:
                 return self._respond(409, {"error": "password limit reached"})
             password = PASS2
+            suffix = 2
+            while password in records:
+                password = f"{PASS2}-{suffix}"
+                suffix += 1
             row = entry(password, form.get("label", "New"))
             row.update(
                 device_ids=[], vk_hash=form.get("vk_hash", ""),
@@ -408,6 +412,16 @@ class AttachedTests(unittest.TestCase):
         self.assertEqual(profile["rawPort"], 65003)
         self.assertIsNone(profile["directPort"])  # native direct listener disabled
         self.assertEqual(parse_qs(urlsplit(profile["qwdtt_url"]).query)["raw"], ["65003"])
+
+    def test_multiple_creates_return_distinct_opaque_ids(self):
+        before = self.result("attached/users")["users"]
+        created = [self.result("attached/users/create", "POST", {"label": f"Demo batch {i}", "days": 7, "max_devices": 2}) for i in (1, 2)]
+        ids = [row["id"] for row in created]
+        self.assertEqual(len(set(ids)), 2)
+        self.assertEqual(len(self.result("attached/users")["users"]), len(before) + 2)
+        for uid in ids:
+            self.result("attached/users/delete", "POST", {"id": uid})
+        self.assertEqual(self.result("attached/users")["users"], before)
 
     def test_invalid_config_and_real_panel_login(self):
         for config in (

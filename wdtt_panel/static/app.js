@@ -1797,15 +1797,20 @@
       } catch (_) { toast("Не удалось выйти", true); }
     };
 
-    let users = [], capabilities = config.capabilities || config, loaded = false;
+    let users = [], capabilities = config.capabilities || config, loaded = false, passwordLimit = null;
+    const selected = new Set();
+    const opaqueId = id => typeof id === "string" && /^[0-9a-f]{64}$/.test(id);
     const modal = $("#q-modal"), content = $("#q-content"), message = $("#q-message");
     const directory = () => location.hash === "#users";
     const can = action => capabilities.users?.[action] === true;
     const count = n => Number.isSafeInteger(n) && n >= 0;
     const label = user => user.label || "Без имени";
     const volume = bytes => formatBytes(bytes).replace(/([KMGT])B$/, "$1iB");
-    const total = user => capabilities.metrics?.traffic_counters === true && count(user.down_bytes) &&
-      count(user.up_bytes) ? user.up_bytes + user.down_bytes : null;
+    const traffic = (user,field) => capabilities.metrics?.traffic_counters === true && count(user[field]) ? user[field] : null;
+    const total = user => traffic(user,"down_bytes") !== null && traffic(user,"up_bytes") !== null &&
+      count(user.up_bytes + user.down_bytes) ? user.up_bytes + user.down_bytes : null;
+    const devicesCount = user => Array.isArray(user.device_ids) ? user.device_ids.length : null;
+    const activeCount = user => count(user.active_devices) ? user.active_devices : null;
     const status = user => {
       if (user.is_deactivated === true) return "Отключён";
       if (!count(user.expires_at)) return "Неизвестно";
@@ -1831,22 +1836,72 @@
         `Накопленные данные · показано ${Math.min(5,items.length)} из ${users.length}` : "";
     }
 
-    function list() {
+    const collator = new Intl.Collator("ru", {numeric:true, sensitivity:"base"});
+    function sortValue(user, key) {
+      switch (key) {
+        case "name": return label(user);
+        case "rx": return traffic(user,"down_bytes");
+        case "tx": return traffic(user,"up_bytes");
+        case "total": return total(user);
+        case "devices": return devicesCount(user);
+        case "active": return activeCount(user);
+        case "expiry": return count(user.expires_at) ? (user.expires_at || Infinity) : null;
+        case "status": return ({"Включён":0,"Отключён":1,"Истёк":2})[status(user)] ?? null;
+        default: return null;
+      }
+    }
+    function visibleUsers() {
+      if (!directory()) return users.slice(0,4);
       const query = $("#q-search").value.trim().toLowerCase(), filter = $("#q-filter").value;
-      const matches = directory() ? users.filter(user => label(user).toLowerCase().includes(query) &&
-        (!filter || status(user) === filter)) : users.slice(0,4);
+      const key = $("#q-sort").value, direction = $("#q-order").value === "desc" ? -1 : 1;
+      return users.filter(user => label(user).toLowerCase().includes(query) && (!filter || status(user) === filter))
+        .sort((a,b) => {
+          const left = sortValue(a,key), right = sortValue(b,key);
+          // Missing telemetry stays last in both sort orders. Never convert unknown to zero.
+          if ((left === null) !== (right === null)) return left === null ? 1 : -1;
+          const primary = left === null ? 0 : key === "name" ? collator.compare(left,right) : left === right ? 0 : left < right ? -1 : 1;
+          return direction * primary || collator.compare(label(a),label(b)) || a.id.localeCompare(b.id);
+        });
+    }
+    function remainingCapacity() {
+      return loaded && count(passwordLimit) ? Math.min(10,Math.max(0,passwordLimit-users.length)) : 0;
+    }
+    function bulkControls(matches = visibleUsers()) {
+      if (!directory()) selected.clear();
+      const shown = new Set(matches.map(user=>user.id));
+      for (const id of selected) if (!shown.has(id)) selected.delete(id);
+      const enabled = directory() && loaded && !paused && !saving;
+      $("#q-bulk").hidden = !directory();
+      $("#q-selected").textContent = `Выбрано ${selected.size}`;
+      const all = $("#q-select-all");
+      all.checked = matches.length > 0 && selected.size === matches.length;
+      all.indeterminate = selected.size > 0 && selected.size < matches.length;
+      all.disabled = !enabled || !matches.length;
+      const action = $("#q-bulk-action");
+      for (const option of action.options) if (option.value) option.disabled = !can(option.value);
+      if (action.selectedOptions[0]?.disabled) action.value = "";
+      action.disabled = !enabled || !selected.size;
+      $("#q-bulk-apply").disabled = !enabled || !selected.size || !can(action.value);
+      $("#q-bulk-create").hidden = !can("create") || !loaded;
+      $("#q-bulk-create").disabled = !enabled || remainingCapacity() < 1;
+    }
+    function list() {
+      const matches = visibleUsers();
+      bulkControls(matches);
       const focus = document.activeElement;
       const previousId = focus?.qid;
       $("#q-list").innerHTML = matches.map(user => {
         const name = escapeHtml(label(user)), access = status(user);
         const expires = count(user.expires_at) ? (user.expires_at ? new Date(user.expires_at*1000).toLocaleDateString("ru-RU") : "Бессрочно") : "—";
-        const devices = Array.isArray(user.device_ids) ? user.device_ids.length : "—";
+        const devices = devicesCount(user) ?? "—";
+        const box = directory() ? `<input class="q-select" type="checkbox" data-select aria-label="Выбрать ${name}" ${selected.has(user.id) ? "checked" : ""} ${paused || saving ? "disabled" : ""}>` : "";
+        const rx = traffic(user,"down_bytes"), tx = traffic(user,"up_bytes");
         return `<div class="q-row">
-          <strong><i aria-hidden="true">${escapeHtml(Array.from(label(user))[0].toUpperCase())}</i>${name}</strong>
+          <strong>${box}<i aria-hidden="true">${escapeHtml(Array.from(label(user))[0].toUpperCase())}</i>${name}</strong>
           <span class="q-tag ${access === "Включён" ? "q-ok" : ""}">${access}</span>
-          <span>Устройства <b>${devices} / ${count(user.max_devices) ? user.max_devices : "—"}</b></span>
+          <span class="q-device-data">Устройства <b>${devices} / ${count(user.max_devices) ? user.max_devices : "—"}</b><small>Активно: ${activeCount(user) ?? "—"}</small></span>
           <span>${user.expires_at > 0 ? "До " : ""}${expires}</span>
-          <span>${total(user) == null ? "—" : volume(total(user))}</span>
+          <span class="q-traffic-data">${total(user) == null ? "—" : volume(total(user))}<small>↓ ${rx === null ? "—" : volume(rx)} · ↑ ${tx === null ? "—" : volume(tx)}</small></span>
           <div class="q-tools">
             ${can("export_profile") ? `<button data-export aria-label="QR-код и ссылка для ${name}">${icon("qr")} Профиль</button>` : ""}
             <button data-details title="Параметры" aria-label="Параметры для ${name}">${icon("edit")}</button>
@@ -1854,6 +1909,12 @@
       }).join("") || (loaded ? "Пользователи не найдены" : "Нет данных");
       $$(".q-row").forEach((row,index) => {
         const user = matches[index];
+        const checkbox = row.querySelector("[data-select]");
+        if (checkbox) checkbox.onchange = () => {
+          if (paused || saving) { checkbox.checked = selected.has(user.id); return; }
+          if (checkbox.checked) selected.add(user.id); else selected.delete(user.id);
+          bulkControls(matches);
+        };
         row.querySelectorAll("button").forEach(button => {
           button.qid = user.id;
           button.onclick = () => button.hasAttribute("data-export") ? exportProfile(user) : edit(user);
@@ -1886,6 +1947,8 @@
       $("#q-active").textContent = $("#q-limit").textContent = "";
       $("#q-create").hidden = true;
       users = [];
+      selected.clear();
+      passwordLimit = null;
       loaded = false;
       chart();
       list();
@@ -1921,6 +1984,7 @@
         $("#q-api").classList.add("q-ok");
         $("#q-count").textContent = count(overview.users) ? overview.users : result?.users.length ?? "—";
         const limit = result?.password_limit ?? overview.generated_password_limit;
+        passwordLimit = count(limit) ? limit : null;
         $("#q-limit").textContent = count(limit) ? `Лимит паролей · ${limit}` : "Лимит неизвестен";
         $("#q-devices").textContent = count(overview.devices) ? overview.devices : "—";
         $("#q-active").textContent = count(overview.active_devices) ? `Активных устройств · ${overview.active_devices}` : "Активность неизвестна";
@@ -1966,7 +2030,7 @@
           if (port == null ? params.has(field) : (!Number.isInteger(port) || port < 1 || port > 65535 ||
               params.getAll(field).length !== 1 || params.get(field) !== String(port))) throw new Error();
         }
-        content.innerHTML = `<p>Профиль даёт доступ к сети. Передавайте его только владельцу.</p>
+        content.innerHTML = `<p>Профиль даёт доступ к сети. Передавайте его только владельцу. Привязка устройства происходит при первом подключении с этим профилем, вручную API не привязывает.</p>
           <canvas role="img" aria-label="QR-код профиля"></canvas>
           <button class="q-primary">Скопировать ссылку</button>
           <details><summary>Показать ссылку</summary></details>`;
@@ -2077,6 +2141,9 @@
         .map(([name,port]) => `${name} ${port}`);
       info.textContent = ports.length ? `Внешние порты · ${ports.join(" · ")}. Связность не проверена.` : "Внешние порты Raw и Direct не указаны.";
       content.append(info);
+      const onlineInfo = document.createElement("p");
+      onlineInfo.textContent = "Последний онлайн: API не предоставляет эту историю. Активных устройств сейчас: " + (activeCount(user) ?? "нет данных") + ".";
+      content.append(onlineInfo);
       if (Array.isArray(user.device_ids)) {
         user.device_ids.forEach(id => {
           if (typeof id === "string" && /^[0-9a-f]{64}$/.test(id)) {
@@ -2089,10 +2156,119 @@
       action("Удалить пользователя", "delete");
     }
 
+    const bulkTitles = {activate:"Включить доступ",deactivate:"Отключить доступ",unbind_device:"Отвязать устройства",delete:"Удалить пользователей"};
+    async function runBatch(plan) {
+      if (paused || saving || !loaded || $("#q-refresh").disabled || !plan.length || plan.length > 100) return;
+      saving = true;
+      const current = generation, progress = $("#q-bulk-result");
+      const buttons = [...content.querySelectorAll("button")];
+      buttons.forEach(button => button.disabled = true);
+      $("#q-close").disabled = true;
+      list();
+      let done = 0;
+      const update = text => { progress.textContent = text; if (generation === current && modal.open) message.textContent = text; };
+      try {
+        for (const operation of plan) {
+          update(`Выполняется ${done+1} из ${plan.length}…`);
+          await attachedRequest("users/" + operation.action, operation.payload);
+          done++;
+        }
+        selected.clear();
+        update(`Готово: подтверждено ${done} из ${plan.length} операций.`);
+        if (generation === current && modal.open) close();
+        toast(`Готово: ${done} операций`);
+        saving = false;
+        await refresh();
+      } catch (_) {
+        const reason = `Массовая операция остановлена: подтверждено ${done} из ${plan.length}. Не повторяйте автоматически. Нажмите «Обновить» и проверьте список и остановившуюся операцию.`;
+        update(reason);
+        saving = false;
+        pause(reason);
+      } finally {
+        saving = false; $("#q-close").disabled = false; bulkControls();
+      }
+    }
+    function makeBulkPlan(action,rows) {
+      if (!can(action) || !rows.length || rows.length > 100 || !rows.every(user=>opaqueId(user.id))) return null;
+      const plan = [];
+      for (const user of rows) {
+        if (action === "unbind_device") {
+          if (!Array.isArray(user.device_ids) || !user.device_ids.every(opaqueId) ||
+              new Set(user.device_ids).size !== user.device_ids.length) return null;
+          for (const id of user.device_ids) {
+            plan.push({action:"unbind-device",payload:{id:user.id,device_id:id}});
+            if (plan.length > 100) return null;
+          }
+        } else if (action === "activate" || action === "deactivate") {
+          if (typeof user.is_deactivated !== "boolean") return null;
+          if ((action === "activate" && user.is_deactivated) || (action === "deactivate" && !user.is_deactivated)) {
+            plan.push({action,payload:{id:user.id}});
+          }
+        } else if (action === "delete") plan.push({action,payload:{id:user.id}});
+        else return null;
+      }
+      return plan.length <= 100 ? plan : null;
+    }
+    function applyBulk() {
+      if (paused || saving || !loaded || $("#q-refresh").disabled) return;
+      const action = $("#q-bulk-action").value, rows = visibleUsers().filter(user=>selected.has(user.id));
+      const plan = makeBulkPlan(action,rows);
+      if (!plan) { $("#q-bulk-result").textContent = "Недостаточно данных или превышен лимит 100 операций. Обновите список или уменьшите выбор."; return; }
+      if (!plan.length) { $("#q-bulk-result").textContent = "Для выбранных пользователей действие уже выполнено или нет устройств."; return; }
+      const names = rows.map(label).join(", ");
+      if (!confirm(`${bulkTitles[action]}? Пользователей выбрано: ${rows.length}. Операций будет: ${plan.length}.
+${names}
+Операции выполняются последовательно и остановятся при ошибке.`)) return;
+      runBatch(plan);
+    }
+    function bulkCreate() {
+      if (paused || saving || !loaded || !can("create") || $("#q-refresh").disabled) return;
+      const available = remainingCapacity();
+      if (!available) return;
+      open("Создать несколько пользователей", `<p>Доступно по лимиту API: ${available}. Создание идёт последовательно.</p>
+        <form autocomplete="off">
+          <label>Префикс имён<input name="prefix" maxlength="60" required placeholder="Например, Гость"></label>
+          <label>Количество<input name="quantity" type="number" min="1" max="${available}" value="1" required></label>
+          <label>Срок в днях<input name="days" type="number" min="1" max="365" value="30" required></label>
+          <label>Лимит устройств<input name="max_devices" type="number" min="1" max="65535" value="1" required></label>
+          <button class="q-primary">Создать</button>
+        </form>`);
+      const form = content.querySelector("form");
+      form.onsubmit = event => {
+        event.preventDefault();
+        if (saving || paused || !loaded) return;
+        const prefix = form.elements.prefix.value.trim(), quantity = Number(form.elements.quantity.value);
+        const days = Number(form.elements.days.value), max_devices = Number(form.elements.max_devices.value);
+        if (!prefix || prefix.length > 60 || !Number.isInteger(quantity) || quantity < 1 || quantity > remainingCapacity() ||
+            !Number.isInteger(days) || days < 1 || days > 365 ||
+            !Number.isInteger(max_devices) || max_devices < 1 || max_devices > 65535) {
+          message.textContent = "Проверьте значения и доступный лимит."; return;
+        }
+        const names = Array.from({length:quantity},(_,i)=>prefix + " #" + (i+1));
+        const existing = new Set(users.map(user=>label(user).toLocaleLowerCase()));
+        if (names.some(name=>name.length>64 || existing.has(name.toLocaleLowerCase()))) {
+          message.textContent = "Имя уже существует или слишком длинное. Укажите другой префикс."; return;
+        }
+        if (!confirm(`Создать ${quantity} пользователей на ${days} дней, лимит устройств ${max_devices}?
+${names.join(", ")}`)) return;
+        runBatch(names.map(label=>({action:"create",payload:{label,days,max_devices}})));
+      };
+    }
     $("#q-create").onclick = () => edit();
     $("#q-search").oninput = $("#q-filter").onchange = list;
+    $("#q-sort").onchange = $("#q-order").onchange = list;
+    $("#q-select-all").onchange = event => {
+      if (paused || saving || !loaded) return;
+      const rows = visibleUsers();
+      for (const user of rows) if (event.target.checked) selected.add(user.id); else selected.delete(user.id);
+      list();
+    };
+    $("#q-bulk-action").onchange = () => bulkControls();
+    $("#q-bulk-apply").onclick = applyBulk;
+    $("#q-bulk-create").onclick = bulkCreate;
     $("#q-refresh").onclick = () => refresh(true);
-    $("#q-close").onclick = modal.oncancel = close;
+    $("#q-close").onclick = close;
+    modal.oncancel = event => { if (saving) event.preventDefault(); else close(); };
     window.addEventListener("pagehide", close);
     window.addEventListener("hashchange", route);
     document.addEventListener("visibilitychange", () => {
