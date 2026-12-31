@@ -12,6 +12,15 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class InstallScriptTests(unittest.TestCase):
+    def test_opt_in_geo_recovery_start_limit(self):
+        script = (Path(__file__).resolve().parents[1] / "install.sh").read_text(encoding="utf-8")
+        self.assertIn('WDTT_SAFE_GEO_RECOVERY:-0', script)
+        optional = script.split('if [[ -f "$PRIVATE_STATE_DIR/geo-recovery-enabled" ]]; then', 1)[1].split('  fi', 1)[0]
+        self.assertIn('--recover-geofiles', optional)
+        self.assertIn('90-wdtt-geo-recovery.conf', optional)
+        self.assertIn('StartLimitIntervalSec=60', optional)
+        self.assertIn('StartLimitBurst=3', optional)
+
     def test_version_is_consistent(self):
         installer = (ROOT / "install.sh").read_text(encoding="utf-8")
         package = (ROOT / "wdtt_panel" / "__init__.py").read_text(encoding="utf-8")

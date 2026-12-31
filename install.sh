@@ -899,6 +899,12 @@ write_xray_services() {
   if [[ -f "$PRIVATE_STATE_DIR/geo-recovery-enabled" ]]; then
     geo_recovery_hook="WorkingDirectory=$INSTALL_DIR
 ExecStartPre=/usr/bin/python3 -m wdtt_panel.admin --recover-geofiles"
+    install -d -m 0755 "/etc/systemd/system/$XRAY_SERVICE.d"
+    cat > "/etc/systemd/system/$XRAY_SERVICE.d/90-wdtt-geo-recovery.conf" <<'EOF'
+[Unit]
+StartLimitIntervalSec=60
+StartLimitBurst=3
+EOF
   fi
   cat > /etc/systemd/system/wdtt-xray-vless-firewall.service <<EOF
 [Unit]
@@ -1681,6 +1687,7 @@ uninstall_panel() {
   systemctl disable --now "$LEGACY_CASCADE_SERVICE" "$XRAY_SERVICE" "$XRAY_CASCADE_SERVICE" "$XRAY_GATEWAY_SERVICE" wdtt-panel-geofiles-update.timer wdtt-panel-geofiles-update.service 2>/dev/null || true
   systemctl stop wdtt-xray-vless-firewall.service 2>/dev/null || true
   rm -f /etc/systemd/system/wdtt-xray-vless-firewall.service
+  rm -f "/etc/systemd/system/$XRAY_SERVICE.d/90-wdtt-geo-recovery.conf"
   rm -f "/etc/systemd/system/$LEGACY_CASCADE_SERVICE" "/etc/systemd/system/$XRAY_SERVICE" "/etc/systemd/system/$XRAY_CASCADE_SERVICE" "/etc/systemd/system/$XRAY_GATEWAY_SERVICE" /etc/systemd/system/wdtt-panel-geofiles-update.service /etc/systemd/system/wdtt-panel-geofiles-update.timer
   rm -f "$NGINX_FILE" "$ADMIN_WRAPPER" "$SUDOERS_FILE" "$MANAGER_WRAPPER" /usr/local/sbin/wddt-panel /usr/local/sbin/wdtt-pane "$UPDATE_WRAPPER" "$UNINSTALL_WRAPPER" "$STATUS_WRAPPER" "$GEOFILES_UPDATE_WRAPPER" "$BACKUP_RUNNER" "$CASCADE_RULES_WRAPPER" "$GATEWAY_RULES_WRAPPER"
   rm -rf "$INSTALL_DIR" "$CONFIG_DIR"
