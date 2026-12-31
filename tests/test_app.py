@@ -280,6 +280,34 @@ class AppSmokeTests(unittest.TestCase):
         self.assertEqual(created["vk_hash"], "manual_two")
         self.assertEqual(created["password"], "AutoDemoUser123")
 
+    def test_route_plan_is_authenticated_pure_preview(self):
+        headers, _ = self.request("/private-panel-path/login", "POST",
+                                  b"username=admin&password=Panel-password-12345")
+        cookie = headers["headers"]["Set-Cookie"].split(";", 1)[0]
+        session = read_session(cookie.split("=", 1)[1], "test-session-secret")
+        csrf = csrf_token(session["n"], "test-session-secret")
+        payload = json.dumps({"version": 1, "mode": "standalone", "listen_port": 17890,
+                              "default": "direct", "egress": [], "rules": []}).encode()
+        endpoint = "/private-panel-path/api/xray/route-plan"
+        with mock.patch.object(app.Panel, "admin", side_effect=AssertionError("root helper called")), \
+             mock.patch.object(app.Panel, "_legacy_admin", side_effect=AssertionError("root helper called")):
+            headers, _ = self.request(endpoint, "POST", payload, cookie=cookie)
+            self.assertTrue(headers["status"].startswith("403"))
+            headers, _ = self.request(endpoint, "GET", cookie=cookie)
+            self.assertTrue(headers["status"].startswith("405"))
+            headers, body = self.request(endpoint, "POST", payload, cookie=cookie, csrf=csrf)
+            self.assertTrue(headers["status"].startswith("200"))
+            result = json.loads(body)["result"]
+            self.assertFalse(result["mutates_host"])
+            self.assertEqual(result["xray_preview"]["inbounds"][0]["listen"], "127.0.0.1")
+            self.assertEqual(result["normalized"]["mode"], "standalone")
+            for bad in (b'{"mode":"attached"}', b'{"a":1,"a":2}', b"x" * (256 * 1024 + 1)):
+                headers, _ = self.request(endpoint, "POST", bad, cookie=cookie, csrf=csrf)
+                self.assertTrue(headers["status"].startswith("400"))
+        headers, page = self.request("/private-panel-path/", cookie=cookie)
+        self.assertIn(b'id="managed-plan-preview"', page)
+        self.assertIn(b'id="managed-plan-result"', page)
+
     def test_telegram_settings_routes_call_root_helper(self):
         form = b"username=admin&password=Panel-password-12345"
         headers, _ = self.request("/private-panel-path/login", "POST", form)

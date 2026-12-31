@@ -143,6 +143,32 @@
     return data.result ?? data;
   }
 
+  async function previewManagedPlan() {
+    const button = $("#managed-plan-preview");
+    const result = $("#managed-plan-result");
+    const status = $("#managed-plan-status");
+    result.value = "";
+    status.textContent = "";
+    setBusy(button, true);
+    try {
+      const raw = $("#managed-plan-json").value;
+      const response = await fetch(BASE + "api/xray/route-plan", {
+        method: "POST",
+        headers: {"Accept": "application/json", "Content-Type": "application/json", "X-CSRF-Token": CSRF},
+        body: raw
+      });
+      const data = await response.json();
+      if (!response.ok || data.ok !== true || data.result?.mutates_host !== false) {
+        throw new Error("План отклонён. Проверьте JSON, режим standalone, имена выходов и порты.");
+      }
+      if (raw !== $("#managed-plan-json").value) throw new Error("План изменён. Выполните проверку снова.");
+      result.value = JSON.stringify(data.result, null, 2);
+      status.textContent = "План проверен. Система и работающие сервисы не изменены.";
+    } catch (error) {
+      status.textContent = error.message || "Не удалось проверить план";
+    } finally { setBusy(button, false); }
+  }
+
   function toast(message, error = false) {
     const node = $("#toast");
     node.textContent = message;
@@ -1601,6 +1627,8 @@
       const deleted = event.target.closest("[data-delete-backup]"); if (deleted) deleteBackup(deleted.dataset.deleteBackup);
     });
     $("#save-xray").addEventListener("click", saveXray);
+    $("#managed-plan-preview").addEventListener("click", previewManagedPlan);
+    $("#managed-plan-json").addEventListener("input", () => { $("#managed-plan-result").value = ""; $("#managed-plan-status").textContent = ""; });
     $("#install-xray").addEventListener("click", installXray);
     $("#install-warp").addEventListener("click", installWarp);
     $("#create-warp").addEventListener("click", () => createWarpProfile());

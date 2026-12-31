@@ -21,6 +21,7 @@ from wsgiref.simple_server import WSGIServer, make_server
 
 from .attached_admin import AttachedAdmin, AttachedError, MAX_INPUT as ATTACHED_MAX_INPUT, ROUTES as ATTACHED_ROUTES
 from .core import ValidationError, normalize_hash, normalize_user_label, traffic_quota
+from .managed_setup import MAX_INPUT as MANAGED_MAX_INPUT, PlanError as ManagedPlanError, preview_plan
 from .security import create_session, read_session, verify_csrf, verify_password
 
 
@@ -336,6 +337,21 @@ class Panel:
             return self.json_response(start_response, 409, {
                 "ok": False, "code": "not_attached", "error": "Panel is not in attached mode",
             })
+        if route == "xray/route-plan":
+            # Pure planning only: no helper, filesystem, network or host actions.
+            if method != "POST":
+                return self.json_response(start_response, 405, {"ok": False, "error": "Use POST"})
+            try:
+                length = int(environ.get("CONTENT_LENGTH") or "0")
+                if not 0 < length <= MANAGED_MAX_INPUT:
+                    raise ManagedPlanError("JSON plan is empty or too large")
+                raw = environ["wsgi.input"].read(length)
+                if len(raw) != length:
+                    raise ManagedPlanError("Incomplete JSON body")
+                result = preview_plan(raw)
+            except (ManagedPlanError, ValueError, RecursionError):
+                return self.json_response(start_response, 400, {"ok": False, "error": "Invalid standalone route plan"})
+            return self.json_response(start_response, 200, {"ok": True, "result": result})
         payload = self.read_json(environ) if method == "POST" else {}
         if route == "vk-hashes":
             if method == "GET":

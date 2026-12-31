@@ -50,7 +50,7 @@
         <div class="q-metrics">
           <article class="q-card q-server">
             <h2 data-icon="server">Сервер qWDTT</h2>
-            <strong id="q-api">Проверка…</strong><small>Доступ к API управления</small>
+            <strong id="q-api">Проверка…</strong><small>Доступ к API управления</small><small>Подключённый режим: сеть и настройки хоста не изменяются.</small>
             <svg viewBox="0 0 130 116" class="q-rack" fill="none" aria-hidden="true">
               <defs>
                 <linearGradient id="top" x2="1" y2="1"><stop stop-color="#41898f"/><stop offset="1" stop-color="#194856"/></linearGradient>
@@ -133,7 +133,7 @@
 
   <main class="content">
     <header class="topbar">
-      <div><p class="eyebrow">SERVER CONSOLE</p><h1 id="page-title">Обзор</h1></div>
+      <div><p class="eyebrow">SERVER CONSOLE · КЛАССИЧЕСКИЙ РЕЖИМ</p><h1 id="page-title">Обзор</h1></div>
       <div class="top-actions"><a class="panel-android-link" data-android-release href="https://github.com/lebrit/wdtt-control-panel-android/releases" target="_blank" rel="noopener noreferrer" title="Android-приложение на GitHub Releases">Android ↗</a><span class="host-pill" id="panel-version-pill">v{{VERSION}}</span><span class="host-pill">{{PUBLIC_HOST}}</span><button id="theme-toggle" class="secondary theme-toggle" type="button" aria-pressed="false"><span aria-hidden="true">☀</span><span id="theme-toggle-label">Светлая тема</span></button></div>
     </header>
 
@@ -163,7 +163,7 @@
     </section>
 
     <section class="tab" id="tab-xray">
-      <div class="section-head"><div><p class="eyebrow">XRAY CORE</p><h2>Исходящие и конфигурации Xray</h2><p class="muted">Чтобы правила WARP и маршруты работали для телефона, включите ниже шлюз WDTT → Xray. Без него Xray существует отдельно и трафик WDTT в него не попадает.</p></div><div class="inline-actions"><button id="install-xray" class="secondary">Установить Xray</button><button id="save-xray" class="primary">Сохранить и применить</button></div></div>
+      <div class="section-head"><div><p class="eyebrow">XRAY CORE</p><h2>Исходящие и конфигурации Xray</h2><p class="muted">Чтобы правила WARP и маршруты работали для телефона, включите ниже шлюз WDTT → Xray. Без него Xray существует отдельно и трафик WDTT в него не попадает. Изменения хоста применяйте только на специально выделенном сервере WDTT. Для предварительного плана маршрутов используйте локальный мастер <code>python3 -m wdtt_panel.managed_setup wizard</code>.</p></div><div class="inline-actions"><button id="install-xray" class="secondary">Установить Xray</button><button id="save-xray" class="primary">Сохранить и применить</button></div></div>
       <div class="system-grid">
         <article class="panel-card">
           <div class="section-head"><div><p class="eyebrow">RUNTIME</p><h2>Служба Xray</h2></div><span id="xray-status" class="badge warn">не установлен</span></div>
@@ -176,6 +176,17 @@
           <div class="section-head"><div><p class="eyebrow">CLOUDFLARE WARP</p><h2>Исходящий WARP</h2></div><span id="warp-status" class="badge warn">не настроен</span></div>
           <p id="warp-info" class="muted">Создайте профиль — панель добавит защищённый WireGuard-исходящий в Xray.</p>
           <div class="button-row"><button id="install-warp" class="secondary">Установить WARP</button><button id="create-warp" class="primary">Создать профиль</button><button id="ping-warp" class="secondary">Пинг WARP</button><button id="restart-warp" class="secondary">Перезапустить</button><button id="recreate-warp" class="danger">Пересоздать</button></div>
+        </article>
+        <article class="panel-card wide">
+          <h2>Предварительный план маршрутов</h2>
+          <p class="muted">Только в классическом режиме на выделенном сервере. Проверка JSON и порядок маршрутов без установки, запуска служб или изменений сети. Локальные SOCKS/HTTP/WARP-прокси должны быть заранее подготовлены.</p>
+          <label for="managed-plan-json">План (JSON, без паролей)</label>
+          <textarea id="managed-plan-json" rows="9" class="compact-textarea mono" spellcheck="false" maxlength="262144">{"version":1,"mode":"standalone","listen_port":17890,"default":"direct","egress":[],"rules":[]}</textarea>
+          <div class="button-row"><button type="button" class="secondary" id="managed-plan-preview">Проверить и показать план</button></div>
+          <p id="managed-plan-status" role="status" class="muted"></p>
+          <label for="managed-plan-result">Результат проверки и фрагмент для ручного добавления в Managed</label>
+          <textarea id="managed-plan-result" rows="10" class="compact-textarea mono" spellcheck="false" readonly></textarea>
+          <p class="muted">Это не кнопка применения. Скопируйте нужные исходящие и правила в существующий редактор Managed, проверьте резервную копию и отсутствие совпадающих тегов перед сохранением. По умолчанию ничего не меняется.</p>
         </article>
         <article class="panel-card wide">
           <div class="section-head"><h2>VLESS-подключения</h2><button id="create-vless-profile" class="primary">Создать профиль</button></div>

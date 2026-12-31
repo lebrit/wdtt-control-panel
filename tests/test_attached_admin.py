@@ -343,7 +343,7 @@ class AttachedTests(unittest.TestCase):
         posts = ["users/create", "users/create-auto", "users/bulk", "users/update", "users/delete",
                  "users/unbind", "users/reset-traffic", "users/adjust-plan", "service", "cleanup/apply",
                  "backups/restore", "panel/update", "certificate/renew", "telegram/save", "xray/install",
-                 "xray/save", "warp/restart", "cascade/restart", "vk-hashes/import"]
+                 "xray/save", "xray/route-plan", "warp/restart", "cascade/restart", "vk-hashes/import"]
         for prefix, auth in (("/private/api/", "cookie"), ("/private/api/v1/", "bearer")):
             for route in reads:
                 status, body = self.request(prefix + route, auth=auth)
