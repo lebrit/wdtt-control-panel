@@ -1868,9 +1868,9 @@
   }
 
   // Probe only the panel. Never start the privileged workflows on an ambiguous response.
-  async function attachedRequest(route, body, receiptClock = null) {
+  async function attachedRequest(route, body, receiptClock = null, timeout = 15000) {
     const init = {cache:"no-store", redirect:"error", headers:{Accept:"application/json"}};
-    if (AbortSignal.timeout) init.signal = AbortSignal.timeout(15000);
+    if (AbortSignal.timeout) init.signal = AbortSignal.timeout(timeout);
     if (body) {
       init.method = "POST";
       init.headers["Content-Type"] = "application/json";
@@ -1913,6 +1913,177 @@
       throw error;
     }
     return data.result;
+  }
+
+  function managedControllerUI() {
+    const reasonText = {
+      controller_not_configured:"Контроллер не подключён.",
+      controller_config_invalid:"Настройки контроллера не прошли проверку владельца.",
+      controller_platform_unsupported:"Локальный проверенный контроллер не поддерживается в этой среде.",
+      controller_unavailable:"Связь с контроллером не подтверждена.",
+      handoff_unverified:"Передача пользовательского трафика не подтверждена. Только просмотр и проверка.",
+      health_gate_failed:"Локальная проверка контроллера не прошла.",
+      rollback_failed:"Контроллер сообщил об ошибке восстановления. Нужна проверка владельцем.",
+      busy:"Контроллер занят. Обновите состояние позже.",
+      stale_state:"Ревизия изменилась. Обновите состояние и проверьте план заново.",
+      candidate_mismatch:"Проверенный план не совпал. Обновите и повторите проверку.",
+      invalid_request:"Поля запроса или план не соответствуют контракту.",
+      invalid_plan:"План отклонён контроллером.",
+      invalid_policy:"Политика контроллера недоступна.",
+      approval_required:"Нужно явное подтверждение.",
+      no_previous:"Предыдущий план не сохранён.",
+      outcome_unknown:"Результат операции неизвестен. Обновите состояние, не повторяйте автоматически.",
+      ready:"Контроллер доступен. Локальная проверка не заменяет проверку трафика."
+    };
+    const msg = code => reasonText[code] || reasonText.controller_unavailable;
+    const hex = v => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+    const rev = v => Number.isSafeInteger(v) && v >= 1;
+    const plain = o => !!o && typeof o === "object" && !Array.isArray(o);
+    const shapePlan = p => plain(p) && typeof p.default === "string" && Array.isArray(p.rules);
+    const currentOk = o => plain(o) && rev(o.revision) && hex(o.state_hash) && shapePlan(o.plan) && Array.isArray(o.connectors) &&
+      o.connectors.every(c=>plain(c)&&typeof c.name==="string"&&typeof c.kind==="string");
+    const capOk = o => plain(o) && ["provided","apply","preview","rollback","handoff_verified"].every(k=>typeof o[k]==="boolean") &&
+      o.scope==="qwdtt-owned-tcp" && o.health_scope==="local_listener";
+    const samePlan = (a,b) => JSON.stringify(a)===JSON.stringify(b);
+    const stamp = () => ({mono:performance.now(),wall:Date.now()});
+    const age = s => s ? Math.max(performance.now()-s.mono,Date.now()-s.wall) : Infinity;
+    const ttl = 120000;
+    const draft = $("#q-managed-draft");
+    let hint = null, active = false, busy = false, generation = 0, viewGeneration = 0, cap = null, current = null, reviewed = null,
+      received = null, expiryTimer = null, note = msg("controller_not_configured"), uncertain = false;
+
+    const available = () => hint?.configured === true;
+    const fresh = () => !!received && Number.isFinite(age(received)) && age(received)>=0 && age(received)<ttl;
+    const previewAllowed = () => active && available() && cap?.provided === true && cap?.preview === true && currentOk(current) && fresh() && !busy && !uncertain;
+    const applyAllowed = () => previewAllowed() && cap.handoff_verified === true && cap.apply === true && reviewed?.data?.changes === true &&
+      (reviewed.operation !== "rollback" || cap.rollback === true) && reviewed.raw === draft.value;
+    function clearReview() {
+      reviewed = null;
+      $("#q-managed-review").hidden = true;
+      $("#q-managed-diff").textContent = "";
+      $("#q-managed-review-id").textContent = "";
+    }
+    function render() {
+      $("#q-managed-badge").textContent = busy ? "Проверка…" : !available() ? "Не подключён" :
+        !cap?.provided ? "Нет данных" : cap.handoff_verified && cap.apply ? "Управление" : "Только просмотр";
+      $("#q-managed-message").textContent = note;
+      $("#q-managed-refresh").hidden = !available();
+      $("#q-managed-refresh").disabled = busy;
+      $("#q-managed-workspace").hidden = !available() || !current;
+      $("#q-managed-preview").disabled = !previewAllowed();
+      $("#q-managed-rollback-preview").disabled = !previewAllowed();
+      draft.disabled = busy || !available() || !current;
+      const applyBtn = $("#q-managed-apply");
+      applyBtn.hidden = !applyAllowed();
+      applyBtn.disabled = !applyAllowed();
+      applyBtn.textContent = reviewed?.operation === "rollback" ? "Восстановить проверенный план" : "Применить проверенный план";
+      $("#q-managed-cancel").disabled = busy;
+    }
+    function expire() {
+      clearTimeout(expiryTimer);
+      if (!received) return;
+      const left = ttl-age(received);
+      if (left>0 && Number.isFinite(left)) expiryTimer=setTimeout(expire,Math.ceil(left));
+      else { received=null; clearReview(); note=msg("stale_state"); render(); }
+    }
+    function showCurrent(value) {
+      current = value;
+      $("#q-managed-revision").textContent = String(value.revision);
+      $("#q-managed-connectors").textContent = value.connectors.map(c=>c.name+" ("+c.kind+")").join(" · ") || "Нет данных";
+      draft.value = JSON.stringify(value.plan,null,2);
+    }
+    async function refresh(manual = false) {
+      if (!active || !available() || busy || (!manual && (current || uncertain))) return;
+      const started = stamp(), token = generation;
+      busy=true; cap=null; current=null; received=null; clearReview(); clearTimeout(expiryTimer);
+      note="Проверяем локальный контроллер…"; render();
+      try {
+        const c = await attachedRequest("managed/capabilities",undefined,null,12000);
+        if(token!==generation) return;
+        if(!capOk(c)) throw Error();
+        cap=c;
+        note=msg(c.reason_code);
+        if(c.provided && c.preview) {
+          const value=await attachedRequest("managed/current",undefined,null,12000);
+          if(token!==generation) return;
+          if(!currentOk(value) || age(started)>=ttl) throw Error();
+          showCurrent(value); received=started; uncertain=false; expire();
+        }
+      } catch(error) {
+        if(token===generation) {cap=null;current=null;received=null;note=msg(error.code);}
+      } finally {busy=false;render();}
+    }
+    async function preview(rollback = false) {
+      if(!previewAllowed()) {if(!fresh()) expire(); return;}
+      let requested, raw=draft.value;
+      if(!rollback) {
+        try{requested=JSON.parse(raw);if(!shapePlan(requested))throw Error();}
+        catch(_){note=msg("invalid_plan");render();return;}
+      }
+      const token=generation, pageToken=viewGeneration, base=current;
+      clearReview(); busy=true; render();
+      try {
+        const data=await attachedRequest(rollback?"managed/rollback-preview":"managed/preview",rollback?undefined:{plan:requested},null,12000);
+        if(token!==generation || pageToken!==viewGeneration || !active || raw!==draft.value) return;
+        if(!fresh() || !plain(data) || data.revision!==base.revision || data.state_hash!==base.state_hash ||
+          !hex(data.candidate_hash) || !shapePlan(data.plan) || !plain(data.diff) || !shapePlan(data.diff.before) ||
+          !samePlan(data.diff.before,base.plan) || !samePlan(data.diff.after,data.plan) || typeof data.changes!=="boolean" ||
+          data.changes !== !samePlan(data.diff.before,data.diff.after)) {
+          received=null;note=msg("stale_state");return;
+        }
+        reviewed={operation:rollback?"rollback":"apply",data,raw};
+        $("#q-managed-review-title").textContent=rollback?"Предыдущий план и сравнение":"Проверенный план и сравнение";
+        $("#q-managed-review-id").textContent="Ревизия "+data.revision+" · кандидат "+data.candidate_hash;
+        $("#q-managed-diff").textContent=JSON.stringify(data.diff,null,2);
+        $("#q-managed-review").hidden=false;
+        note=!data.changes?"План совпадает с текущим. Изменять нечего.":cap.handoff_verified&&cap.apply?
+          "План проверен. Применение требует явного согласия.":msg("handoff_unverified");
+      } catch(error) {
+        if(token===generation){note=msg(error.code);if(["stale_state","candidate_mismatch","controller_unavailable"].includes(error.code))received=null;}
+      } finally{busy=false;render();}
+    }
+    async function apply() {
+      if(!applyAllowed()) return;
+      const selected=reviewed, token=generation, data=selected.data;
+      if(!confirm((selected.operation==="rollback"?"Восстановить предыдущий план?":"Применить изменения?")+
+        "\nРевизия "+data.revision+" · кандидат "+data.candidate_hash+"\nТолько выделенный контроллер.")) return;
+      if(!applyAllowed() || reviewed!==selected) return;
+      clearReview(); received=null; clearTimeout(expiryTimer); busy=true; uncertain=true;
+      note="Операция отправляется. Не повторяйте её автоматически.";render();
+      try {
+        const result=await attachedRequest("managed/"+selected.operation,{plan:data.plan,revision:data.revision,
+          state_hash:data.state_hash,candidate_hash:data.candidate_hash,approve:true},null,45000);
+        if(token!==generation) return;
+        if(!currentOk(result) || !samePlan(result.plan,data.plan) || result.revision!==data.revision+1 ||
+          result.state_hash===data.state_hash) throw new Error();
+        showCurrent(result);uncertain=false;
+        note="Контроллер подтвердил ревизию "+result.revision+". Для следующей операции обновите состояние.";
+      }catch(error){if(token===generation)note=(error.code?msg(error.code):msg("outcome_unknown"))+" Требуется ручное обновление.";}
+      finally{busy=false;render();}
+    }
+    function setHint(value) {
+      const next = plain(value) && typeof value.configured==="boolean" ? value : null;
+      if(hint?.configured===next?.configured && hint?.reason_code===next?.reason_code) return;
+      hint=next;generation++;cap=null;current=null;received=null;clearTimeout(expiryTimer);clearReview();
+      note=available()?"Контроллер настроен. Проверяем доступ.":msg(next?.reason_code||"controller_not_configured");
+      render();
+      if(active && available() && !busy && !uncertain) refresh();
+    }
+    function view(open) {
+      if(active!==open) viewGeneration++;
+      active=open;
+      if(!open) {clearReview();render();return;}
+      if(available() && !current && !busy && !uncertain) refresh();
+      else render();
+    }
+    $("#q-managed-refresh").onclick=()=>refresh(true);
+    $("#q-managed-preview").onclick=()=>preview(false);
+    $("#q-managed-rollback-preview").onclick=()=>preview(true);
+    $("#q-managed-apply").onclick=apply;
+    $("#q-managed-cancel").onclick=()=>{clearReview();note=msg(cap?.reason_code||"controller_unavailable");render();};
+    draft.oninput=()=>{clearReview();render();};
+    render();
+    return {setHint,view};
   }
 
   function attachedPanel(config) {
@@ -1972,6 +2143,7 @@
     };
     const directory = () => activeView() === "users";
     const overviewPage = () => activeView() === "overview";
+    const managedUI = managedControllerUI();
     const can = action => capabilities.users?.[action] === true;
     const count = n => Number.isSafeInteger(n) && n >= 0;
     const label = user => user.label || "Без имени";
@@ -2305,6 +2477,7 @@
         else link.removeAttribute("aria-current");
       });
       syncPageControls();
+      managedUI.view(page === "network");
       list();
     }
 
@@ -2390,6 +2563,7 @@
         // Valid attached mode may have a failed native API and independent local telemetry.
         // Do not display or keep polling observations from a malformed deployment envelope.
         renderTelemetry(overview.telemetry,telemetryStarted);
+        managedUI.setHint(rights.managed_controller);
         receivedOverview = true;
         if (overview.admin_api_reachable !== true) {
           pause(connectionError(overview.admin_api_error_code),
@@ -2421,7 +2595,7 @@
         chart();
         list();
       } catch (error) {
-        if (!receivedOverview) { telemetryPaused = true; renderTelemetry(null); }
+        if (!receivedOverview) { telemetryPaused = true; renderTelemetry(null); managedUI.setHint(null); }
         pause(connectionError(error.code));
       } finally { $("#q-refresh").disabled = false; }
     }

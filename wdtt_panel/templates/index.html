@@ -10,7 +10,7 @@
   <meta name="https-port" content="{{HTTPS_PORT}}">
   <meta name="panel-version" content="{{VERSION}}">
   <title>WDTT Control</title>
-  <link rel="stylesheet" href="{{BASE}}static/app.css?v={{VERSION}}-ui7">
+  <link rel="stylesheet" href="{{BASE}}static/app.css?v={{VERSION}}-ui7m">
 </head>
 <body class="login-body">
   <div id="toast" class="toast" role="status" hidden></div>
@@ -117,10 +117,27 @@
       </section>
       <section id="q-network-page" hidden aria-label="Сеть">
         <article class="q-card q-context"><div class="q-between"><h2>Сеть и маршрутизация</h2><span class="q-tag">Attached</span></div><p>Панель подключена к native API qWDTT. Управление общим Xray, исходящими, WARP, DNS, GeoFiles и резервными путями через этот API недоступно. Для применения нужен отдельно подключённый и разрешённый контроллер.</p><p id="q-network-availability" role="status">Проверяем доступность черновика маршрутов…</p><a href="#diagnostics">Посмотреть наблюдаемые выходы и маршруты →</a></article>
+        <article class="q-card q-context q-managed" id="q-managed-controller-card" aria-label="Выделенный контроллер">
+          <div class="q-between"><h2>Выделенный Managed-контроллер</h2><span id="q-managed-badge" class="q-tag">Не подключён</span></div>
+          <p id="q-managed-message" role="status">Контроллер не подключён.</p>
+          <p class="q-context-note">Область — отдельный qWDTT TCP-выход; проверка локального слушателя не подтверждает передачу пользовательского трафика.</p>
+          <button id="q-managed-refresh" type="button" hidden>Обновить состояние контроллера</button>
+          <div id="q-managed-workspace" hidden>
+            <dl class="q-mode-details"><div><dt>Ревизия</dt><dd id="q-managed-revision">—</dd></div><div><dt>Разрешённые выходы</dt><dd id="q-managed-connectors">—</dd></div></dl>
+            <label for="q-managed-draft">План (default и rules, без адресов соединителей и секретов)</label>
+            <textarea id="q-managed-draft" rows="9" spellcheck="false" maxlength="262144"></textarea>
+            <div class="q-managed-actions"><button id="q-managed-preview" type="button">Проверить изменения</button><button id="q-managed-rollback-preview" type="button">Посмотреть предыдущий план</button></div>
+            <section id="q-managed-review" hidden aria-label="Проверенный план">
+              <h3 id="q-managed-review-title">Сравнение плана</h3><p id="q-managed-review-id"></p>
+              <pre id="q-managed-diff"></pre>
+              <div class="q-managed-actions"><button id="q-managed-apply" type="button" class="q-primary" hidden>Применить проверенный план</button><button id="q-managed-cancel" type="button">Отменить просмотр</button></div>
+            </section>
+          </div>
+        </article>
         <div id="q-routing-plan-slot"></div>
       </section>
       <section id="q-system-page" hidden aria-label="Система">
-        <article class="q-card q-context"><div class="q-between"><h2>Подключение панели</h2><span class="q-tag">Attached</span></div><dl class="q-mode-details"><div><dt>Панель</dt><dd>v{{VERSION}}</dd></div><div><dt>Управление</dt><dd>Native API qWDTT</dd></div><div><dt>Хост</dt><dd>Без системных действий</dd></div></dl><p>Резервные копии хоста, обновление службы и системные настройки не предоставляются stock API. Выполняются владельцем сервера отдельно. Standalone — классическая панель на выделенном сервере; Managed потребует отдельного подтверждённого контроллера и пока не подключён.</p></article>
+        <article class="q-card q-context"><div class="q-between"><h2>Подключение панели</h2><span class="q-tag">Attached</span></div><dl class="q-mode-details"><div><dt>Панель</dt><dd>v{{VERSION}}</dd></div><div><dt>Управление</dt><dd>Native API qWDTT</dd></div><div><dt>Хост</dt><dd>Без системных действий</dd></div></dl><p>Резервные копии хоста, обновление службы и системные настройки не предоставляются stock API. Выполняются владельцем сервера отдельно. Standalone — классическая панель на выделенном сервере; Managed доступен только при подтверждённом отдельном контроллере и проверенной передаче трафика; его состояние видно в разделе «Сеть».</p></article>
       </section>
       <section id="q-directory" class="q-card q-directory" aria-label="Список пользователей">
         <div class="q-between" id="q-preview"><h2>Пользователи</h2><a href="#users">Все пользователи →</a></div><p id="q-access-intro" class="q-context-note" hidden>Пользователи, их связанные устройства и выдача профилей. Возможности определяет текущий API; первое подключение привязывает устройство.</p>
@@ -484,6 +501,6 @@
   </dialog>
 
   </template>
-  <script src="{{BASE}}static/app.js?v={{VERSION}}-ui7" defer></script>
+  <script src="{{BASE}}static/app.js?v={{VERSION}}-ui7m" defer></script>
 </body>
 </html>

@@ -22,6 +22,7 @@ from wsgiref.simple_server import WSGIServer, make_server
 from .attached_admin import AttachedAdmin, AttachedError, MAX_INPUT as ATTACHED_MAX_INPUT, ROUTES as ATTACHED_ROUTES
 from .core import ValidationError, normalize_hash, normalize_user_label, traffic_quota
 from .managed_setup import MAX_INPUT as MANAGED_MAX_INPUT, PlanError as ManagedPlanError, preview_plan
+from .managed_bridge import ManagedControllerBridge, ControllerBridgeError, MAX_BYTES as CONTROLLER_MAX_INPUT, decode as decode_controller_json
 from .security import create_session, read_session, verify_csrf, verify_password
 
 
@@ -71,6 +72,8 @@ class Panel:
                           telemetry_config=self.config.get("telemetry"))
             if self.mode == "attached" else None
         )
+        # Separate from both the stock native API and the legacy root helper.
+        self.managed_controller = ManagedControllerBridge(self.config.get("managed_controller"), CONFIG_FILE) if self.attached is not None else None
         self.base = "/" + str(self.config["base_path"]).strip("/") + "/"
         self.rate_limiter = RateLimiter()
         self.init_state()
@@ -185,6 +188,8 @@ class Panel:
         if relative == "login" and environ["REQUEST_METHOD"] == "POST":
             return self.login(environ, start_response)
         if session is None:
+            if relative.startswith("api/attached/managed/"):
+                return self.json_response(start_response, 401, {"ok": False, "code": "unauthorized"})
             return self.login_page(start_response)
         environ["wdtt.user"] = session.get("u")
 
@@ -338,6 +343,8 @@ class Panel:
         # Gate before any legacy route, parsing, helper invocation or metrics
         # persistence. api_v1 delegates here after its existing bearer auth.
         if self.attached is not None:
+            if route.startswith("attached/managed/"):
+                return self.managed_controller_api(environ, start_response, route[len("attached/managed/"):], method)
             return self.attached_api(environ, start_response, route, method)
         if route == "attached" or route.startswith("attached/"):
             return self.json_response(start_response, 409, {
@@ -511,6 +518,32 @@ class Panel:
             self.audit(environ, action, "ok" if result.get("ok") else "error", str(result.get("error") or ""))
         return self.json_response(start_response, status, result)
 
+    def managed_controller_api(self, environ, start_response, route, method):
+        # The existing authenticated API/CSRF gate runs before this narrow handler.
+        try:
+            payload = {}
+            if method == "POST":
+                try:
+                    size = int(environ.get("CONTENT_LENGTH") or "0")
+                    if not 0 < size < CONTROLLER_MAX_INPUT:
+                        raise ValueError()
+                    raw = environ["wsgi.input"].read(size)
+                    if len(raw) != size:
+                        raise ValueError()
+                    payload = decode_controller_json(raw)
+                except (ValueError, UnicodeError, RecursionError):
+                    raise ControllerBridgeError("invalid_request") from None
+            elif environ.get("CONTENT_LENGTH") not in (None, "", "0", 0):
+                raise ControllerBridgeError("invalid_request")
+            result = self.managed_controller.dispatch(route, method, payload)
+        except ControllerBridgeError as error:
+            if method == "POST" and route in {"preview", "apply", "rollback"}:
+                self.audit(environ, "attached.managed."+route, "error", error.code)
+            return self.json_response(start_response, error.status, {"ok": False, "code": error.code, "error": error.code})
+        if method == "POST":
+            self.audit(environ, "attached.managed."+route, "ok")
+        return self.json_response(start_response, 200, {"ok": True, "result": result})
+
     def attached_api(
         self, environ: dict[str, Any], start_response: Any, route: str, method: str,
     ) -> Iterable[bytes]:
@@ -550,6 +583,10 @@ class Panel:
                 except (ValueError, UnicodeError, RecursionError):
                     raise AttachedError(400, "invalid_input", "Invalid attached-mode JSON") from None
             result = self.attached.dispatch(target, method, payload)
+            # Authenticated clients can discover local bridge configuration without
+            # contacting the socket in native overview polling or public info.
+            if target in {"capabilities", "overview"} and "managed_controller" in self.config:
+                result["capabilities"]["managed_controller"] = self.managed_controller.hint()
         except AttachedError as exc:
             if method == "POST" and target in ATTACHED_ROUTES:
                 self.audit(environ, "attached." + target, "error", exc.code)
