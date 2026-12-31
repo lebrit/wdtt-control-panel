@@ -70,7 +70,7 @@ python3 -m wdtt_panel.telemetry_agent --config /etc/wdtt-telemetry/agent.json
 
 - scope: agent_environment (default) либо host, если проверено реальное окружение;
 - disk_path: абсолютный локальный путь существующего тома; disk_label: только заранее указанное `telemetry.disk_label` (внешний аргумент агента, если оставлен, обязан совпадать). Пути не возвращаются UI;
-- cpu_sample_seconds: 0.05..1 (по умолчанию 0.2 секунды), CPU delta из Linux /proc/stat. MemTotal и MemAvailable из /proc/meminfo; если отсутствуют — null. На Windows без /proc CPU/RAM не выдумываются; disk_usage остаётся реальным локальным счётчиком.
+- cpu_sample_seconds: 0.05..1 (по умолчанию 0.2 секунды), CPU delta из Linux /proc/stat. MemTotal и MemAvailable из /proc/meminfo; если отсутствуют — null. Production producer CLI поддерживает только POSIX/Linux, Windows CLI явно отказывается до чтения config и записи. Windows native защищённый потребитель совместим; внутренние unit helpers на Windows используются только синтетическими локальными fixtures (никакого публичного CLI переключателя).
 - route_status_path: отдельный, явно настроенный абсолютный путь к локальному экспорту supervised health checks/selector (не тот же файл, что output). На POSIX при route_status_path обязательно указать route_status_uid источника и защищённый каталог; на Windows ACL локального источника должен быть проверен оператором. Ни URL, ни произвольной команды для проверки не существует.
 
 Тело входного status-файла (fixture, числа не текущие):

@@ -93,9 +93,19 @@ def _disk(path: Path | None) -> dict[str, int] | None:
         return None
 
 
+def _producer_guard(fixture: bool = False) -> None:
+    # Production producer deliberately supports POSIX only. Its file writes
+    # and disk counters do not implement Windows native no-reparse handles.
+    # A private keyword allows local synthetic unit fixtures, never the CLI.
+    if os.name != "posix" and not fixture:
+        fail("unsupported_producer_platform")
+
+
 def collect_host(*, scope: str = "agent_environment", disk_path: Path | None = None,
-                 disk_label: str | None = None, interval: float = 0.2) -> dict[str, Any]:
+                 disk_label: str | None = None, interval: float = 0.2,
+                 _fixture: bool = False) -> dict[str, Any]:
     """CPU from actual delta, RAM and disk from platform counters only."""
+    _producer_guard(_fixture)
     scope = choice(scope, SCOPES)
     delay = number(interval, 0.05, 1)
     if disk_label is not None:
@@ -143,17 +153,20 @@ def _route_status(config: TelemetryConfig, path: Path | None, expected_uid: int 
 def collect_snapshot(config: TelemetryConfig, *, scope: str = "agent_environment",
                      disk_path: Path | None = None, disk_label: str | None = None,
                      interval: float = 0.2, route_status_path: Path | None = None,
-                     route_status_uid: int | None = None) -> dict[str, Any]:
+                     route_status_uid: int | None = None, _fixture: bool = False) -> dict[str, Any]:
+    _producer_guard(_fixture)
     if not config.enabled or config.snapshot_path is None:
         fail("disabled")
     if route_status_path is not None:
-        if (not route_status_path.is_absolute() or route_status_path.resolve() == config.snapshot_path.resolve()
+        # Lexical comparison only; never resolve/follow a path before the
+        # adapter's descriptor-relative local trust checks.
+        if (not route_status_path.is_absolute() or route_status_path == config.snapshot_path
                 or (os.name == "posix" and route_status_uid is None)):
             fail("invalid_config")
     if disk_label is not None and safe_label(disk_label) != config.disk_label:
         fail("invalid_config")
     host = collect_host(scope=scope, disk_path=disk_path, disk_label=config.disk_label,
-                        interval=interval) if config.host_metrics else None
+                        interval=interval, _fixture=_fixture) if config.host_metrics else None
     now = int(time.time())
     egresses, routes = _route_status(config, route_status_path, route_status_uid, now)
     data = {"schema_version": SCHEMA_VERSION, "generated_at": now,
@@ -163,8 +176,9 @@ def collect_snapshot(config: TelemetryConfig, *, scope: str = "agent_environment
     return data
 
 
-def write_snapshot(config: TelemetryConfig, data: dict[str, Any]) -> None:
+def write_snapshot(config: TelemetryConfig, data: dict[str, Any], *, _fixture: bool = False) -> None:
     """Atomic replacement of only the explicitly configured snapshot file."""
+    _producer_guard(_fixture)
     path = config.snapshot_path
     if not config.enabled or path is None:
         fail("disabled")
@@ -208,7 +222,8 @@ def write_snapshot(config: TelemetryConfig, data: dict[str, Any]) -> None:
         fail("unavailable")
 
 
-def run_once(settings: Mapping[str, Any]) -> dict[str, Any]:
+def run_once(settings: Mapping[str, Any], *, _fixture: bool = False) -> dict[str, Any]:
+    _producer_guard(_fixture)
     data = obj(settings, {"telemetry", "scope", "disk_path", "disk_label", "cpu_sample_seconds",
                          "route_status_path", "route_status_uid"}, {"telemetry"})
     config = TelemetryConfig.from_mapping(data["telemetry"])
@@ -221,8 +236,9 @@ def run_once(settings: Mapping[str, Any]) -> dict[str, Any]:
     if status_uid is not None:
         status_uid = int_range(status_uid, 0, 2**32-1)
     bundle = collect_snapshot(config, scope=scope, disk_path=disk_path, disk_label=disk_label,
-                              interval=interval, route_status_path=status_path, route_status_uid=status_uid)
-    write_snapshot(config, bundle)
+                              interval=interval, route_status_path=status_path, route_status_uid=status_uid,
+                              _fixture=_fixture)
+    write_snapshot(config, bundle, _fixture=_fixture)
     return bundle
 
 
@@ -232,6 +248,9 @@ def main() -> int:
     parser.add_argument("--config-owner-uid", type=int, default=0,
                         help="Trusted POSIX owner of protected config file (default root)")
     args = parser.parse_args()
+    if os.name != "posix":
+        print('{"written":false,"error":"unsupported_producer_platform"}')
+        return 2
     try:
         if not args.config.is_absolute():
             fail("invalid_config")

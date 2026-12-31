@@ -336,7 +336,7 @@ class AgentTests(unittest.TestCase):
                 "cpu 110 0 110 880 0 0 0 0","MemTotal: 1024 kB\nMemFree: 2 kB"]), \
              mock.patch.object(agent.time,"sleep"),mock.patch.object(agent.time,"time",return_value=NOW), \
              mock.patch.object(agent,"_disk",return_value=None):
-            data=agent.collect_host(interval=0.1)
+            data=agent.collect_host(interval=0.1,_fixture=True)
         self.assertEqual(data["cpu_percent"],20.0)
         self.assertIsNone(data["memory"])
         self.assertIsNone(data["disk"])
@@ -347,8 +347,8 @@ class AgentTests(unittest.TestCase):
              mock.patch.object(agent.time,"time",return_value=NOW), \
              mock.patch.object(socket,"socket",side_effect=AssertionError("network not allowed")), \
              mock.patch.object(subprocess,"Popen",side_effect=AssertionError("exec not allowed")):
-            bundle=agent.collect_snapshot(self.typed,route_status_path=self.status,route_status_uid=os.getuid() if os.name=="posix" else None)
-            agent.write_snapshot(self.typed,bundle)
+            bundle=agent.collect_snapshot(self.typed,route_status_path=self.status,route_status_uid=os.getuid() if os.name=="posix" else None,_fixture=True)
+            agent.write_snapshot(self.typed,bundle,_fixture=True)
         view=tm.read_telemetry(self.cfg,now=NOW)
         self.assertEqual(view["snapshot_state"],"fresh")
         self.assertEqual(view["egresses"][0]["observed_at"],NOW-8)
@@ -361,26 +361,26 @@ class AgentTests(unittest.TestCase):
         for mutation in ({"generated_at":NOW-1000}, {"host":{"password":"QA_SECRET"}}, {"url":"http://x"}):
             self.write_source({**self.data,**mutation})
             with mock.patch.object(agent,"collect_host",return_value=self.host),mock.patch.object(agent.time,"time",return_value=NOW):
-                bundle=agent.collect_snapshot(self.typed,route_status_path=self.status,route_status_uid=os.getuid() if os.name=="posix" else None)
+                bundle=agent.collect_snapshot(self.typed,route_status_path=self.status,route_status_uid=os.getuid() if os.name=="posix" else None,_fixture=True)
             self.assertEqual(bundle["egresses"],[])
             self.assertEqual(bundle["routes"],[])
             self.assertNotIn("QA_SECRET",json.dumps(bundle))
 
     def test_same_input_output_rejected(self):
         with self.assertRaises(tm.TelemetryError):
-            agent.collect_snapshot(self.typed,route_status_path=self.output)
+            agent.collect_snapshot(self.typed,route_status_path=self.output,_fixture=True)
 
     def test_atomic_preserves_old_on_invalid_and_rejects_disabled_host_data(self):
         with mock.patch.object(agent.time,"time",return_value=NOW):
             data={"schema_version":1,"generated_at":NOW,"host":self.host,"egresses":[],"routes":[]}
-            agent.write_snapshot(self.typed,data)
+            agent.write_snapshot(self.typed,data,_fixture=True)
             original=self.output.read_bytes()
             with self.assertRaises(tm.TelemetryError):
-                agent.write_snapshot(self.typed,{**data,"egresses":[{"id":"eg","token":"QA_SECRET"}]})
+                agent.write_snapshot(self.typed,{**data,"egresses":[{"id":"eg","token":"QA_SECRET"}]},_fixture=True)
             self.assertEqual(self.output.read_bytes(),original)
             disabled=tm.TelemetryConfig.from_mapping({**self.cfg,"host_metrics":False,"disk_label":None})
             with self.assertRaises(tm.TelemetryError):
-                agent.write_snapshot(disabled,data)
+                agent.write_snapshot(disabled,data,_fixture=True)
             self.assertEqual(self.output.read_bytes(),original)
         self.assertEqual(len(list(self.root.glob(".telemetry-*"))),0)
 
@@ -392,17 +392,29 @@ class AgentTests(unittest.TestCase):
 
     def test_run_once_fixture_no_supervisor_means_unknown_route(self):
         with mock.patch.object(agent,"collect_host",return_value=self.host),mock.patch.object(agent.time,"time",return_value=NOW):
-            bundle=agent.run_once({"telemetry":self.cfg,"disk_path":str(self.root),"disk_label":"Test volume"})
+            bundle=agent.run_once({"telemetry":self.cfg,"disk_path":str(self.root),"disk_label":"Test volume"},_fixture=True)
         self.assertTrue(self.output.is_file())
         self.assertEqual(bundle["egresses"],[])
         result=tm.read_telemetry(self.cfg,now=NOW)
         self.assertEqual(result["routes"][0]["fallback_state"],"unknown")
         self.assertEqual(result["egresses"][0]["health"],"unknown")
 
+    @unittest.skipIf(os.name=="posix","non-POSIX producer explicitly unsupported")
+    def test_windows_producer_entrypoints_fail_before_any_io(self):
+        with mock.patch.object(agent,"_disk",side_effect=AssertionError("disk I/O")), \
+             mock.patch.object(agent,"_read_local_bytes",side_effect=AssertionError("file I/O")), \
+             mock.patch.object(Path,"resolve",side_effect=AssertionError("path resolution")):
+            for fn,args in ((agent.run_once,({"telemetry":self.cfg},)),
+                            (agent.collect_snapshot,(self.typed,)),(agent.write_snapshot,(self.typed,{})),
+                            (agent.collect_host,())):
+                with self.assertRaisesRegex(tm.TelemetryError,"unsupported_producer_platform"):
+                    fn(*args)
+        self.assertFalse(self.output.exists())
+
     def test_invalid_cli_config_rejected_without_write(self):
         for bad in ({"url":"http://x"}, {"cpu_sample_seconds":10.0}, {"scope":"fake"}):
             with self.assertRaises(tm.TelemetryError):
-                agent.run_once({"telemetry":self.cfg,**bad})
+                agent.run_once({"telemetry":self.cfg,**bad},_fixture=True)
         self.assertFalse(self.output.exists())
 
 
