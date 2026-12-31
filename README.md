@@ -2,6 +2,8 @@
 
 **Текущая версия: 0.13.0**
 
+**Android:** [исходный код](https://github.com/lebrit/wdtt-control-panel-android) · [доступные APK и описания версий](https://github.com/lebrit/wdtt-control-panel-android/releases). Совместимость с версией панели указана в описании релиза приложения.
+
 ### Исправления 0.13.0
 
 - Административные операции выполняет root-helper через локальный сокет systemd (0660, root:wdtt-panel). Web-служба сохраняет NoNewPrivileges и ProtectSystem=strict. Telegram, очистка и запись unit-файлов работают независимо от её ограничений.

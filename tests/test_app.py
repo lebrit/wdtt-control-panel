@@ -199,11 +199,15 @@ class AppSmokeTests(unittest.TestCase):
         headers, body = self.request("/private-panel-path/")
         self.assertTrue(headers["status"].startswith("200"))
         self.assertIn(b"WDTT Control", body)
+        self.assertIn(b'href="https://github.com/lebrit/wdtt-control-panel-android/releases" target="_blank" rel="noopener noreferrer"', body)
 
         form = b"username=admin&password=Panel-password-12345"
         headers, _ = self.request("/private-panel-path/login", "POST", form)
         self.assertTrue(headers["status"].startswith("303"))
         cookie = headers["headers"]["Set-Cookie"].split(";", 1)[0]
+        headers, page = self.request("/private-panel-path/", cookie=cookie)
+        self.assertTrue(headers["status"].startswith("200"))
+        self.assertIn(b'href="https://github.com/lebrit/wdtt-control-panel-android/releases" target="_blank" rel="noopener noreferrer"', page)
 
         headers, body = self.request("/private-panel-path/api/overview", cookie=cookie)
         self.assertTrue(headers["status"].startswith("200"))

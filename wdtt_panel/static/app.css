@@ -64,6 +64,10 @@ h2 { font-size: 19px; margin-bottom: 8px; }
 .muted { color: var(--muted); line-height: 1.55; }
 .top-actions, .inline-actions, .button-row { display: flex; gap: 10px; align-items: center; }
 .theme-toggle { display: inline-flex; gap: 8px; align-items: center; white-space: nowrap; }
+.panel-android-link { display: inline-flex; min-height: 40px; align-items: center; justify-content: center; padding: 0 12px; border: 1px solid var(--line); border-radius: 10px; color: var(--text); font-size: 13px; font-weight: 600; text-decoration: none; white-space: nowrap; }
+.panel-android-link:hover, .panel-android-link:focus-visible { color: var(--accent); border-color: var(--accent); }
+.login-card .panel-android-link { margin-top: 16px; }
+
 .host-pill { padding: 9px 13px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
 button.primary, button.secondary, button.danger { min-height: 40px; padding: 0 16px; border-radius: 10px; border: 1px solid transparent; display: inline-flex; align-items: center; justify-content: center; text-align: center; white-space: normal; line-height: 1.2; font-weight: 700; }
 button.primary { background: var(--accent); color: #06110f; }
