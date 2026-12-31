@@ -510,6 +510,25 @@ class Controller:
                 "plan": p, "diff": {"before": s["plan"], "after": p},
                 "changes": p != s["plan"]}
 
+    def _prepared_exact(self, state, journal):
+        """CAS guard while prepared journal exists but runtime is untouched."""
+        try:
+            return (canonical(self.checked_state(self.store.read("state.json"))) == canonical(state) and
+                    canonical(self.store.read("runtime.json")) == canonical(self.policy.compile(state["plan"])) and
+                    canonical(self.store.read("journal.json")) == canonical(journal))
+        except (ControllerError, OSError, ValueError, TypeError):
+            return False
+
+    def _veto_prepared(self, state, journal):
+        # Never roll back/restart merely because authority expired before
+        # the first active mutation. Only remove our exact prepared record
+        # if old state and runtime are still exactly the owned generation.
+        self.gate.invalidate()
+        if not self._prepared_exact(state, journal):
+            self.fault = "controller_unavailable"
+            raise ControllerError("controller_unavailable")
+        self.store.remove("journal.json")
+        raise ControllerError("handoff_unverified")
     def apply(self, s, request, rollback=False):
         if self.fault or not self.runner.healthy():
             if self.gate is not None:
@@ -544,6 +563,16 @@ class Controller:
             # Write-ahead backup is durable before active bytes or process change.
             journal = {"version": VERSION, "phase": "prepared", "previous": s, "proposed": new}
             self.store.write("journal.json", journal)
+            if self.gate is not None:
+                # Journal fsync may stall or permit runtime identity drift.
+                # Check CAS after durable prepare, then refresh live authority
+                # as the final check immediately before first active write.
+                if not self._prepared_exact(s, journal):
+                    self.gate.invalidate()
+                    self.fault = "controller_unavailable"
+                    raise ControllerError("controller_unavailable")
+                if not self.runner.healthy() or not self.gate.check(s):
+                    self._veto_prepared(s, journal)
             try:
                 if self.gate is not None:
                     self.gate.invalidate()

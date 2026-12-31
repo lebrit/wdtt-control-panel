@@ -17,13 +17,25 @@ from test_managed_controller import FakeRunner, A, B, C, request, confirmed
 POSIX = os.name == "posix" and hasattr(socket, "SO_PEERCRED")
 BOOT = "12345678-1234-1234-1234-123456789abc"
 KEY = bytes(range(32))
-STEERING = {"nft":{"nftables":[]},"routes":[],"rules":[],
-            "proof_peer":[{"ifname":h.PROBE_PEER_LINK,"ifindex":10,"link_index":11,"link_netnsid":1,"linkinfo":{"info_kind":"veth"}}]}
-PROBE = {"links":[{"ifname":"lo","link_type":"loopback"},
-                  {"ifname":h.PROBE_LINK,"ifindex":11,"link_index":10,"link_netnsid":0,"linkinfo":{"info_kind":"veth"}},
+def veth(name,index,peer,nsid):
+    return {"ifname":name,"ifindex":index,"link_index":peer,"link_netnsid":nsid,"linkinfo":{"info_kind":"veth"}}
+
+def nsid(n,target):
+    return [{"nsid":n,"name":h.NAMESPACES[target].name}]
+
+BASE_RULES=[{"priority":0,"src":"all","table":"local"},{"priority":32766,"src":"all","table":"main"}]
+STEERING={"nft":{"nftables":[]},"routes4":[],"routes6":[],"rules4":[],"rules6":[],
+          "links":[veth(h.PROBE_PEER_LINK,10,11,1),veth(h.CONTROLLER_PEER_LINK,20,21,2)],
+          "peers":{h.PROBE_PEER_LINK:nsid(1,"probe"),h.CONTROLLER_PEER_LINK:nsid(2,"controller")}}
+PROBE={"nft":{"nftables":[]},"links":[{"ifname":"lo","link_type":"loopback"},
+                  veth(h.PROBE_LINK,11,10,0),
                   {"ifname":h.PROBE_TUN,"linkinfo":{"info_kind":"tun","info_data":{"type":"tun"}}}],
-         "routes4":[{"dst":h.PROBE_PEER_NET,"dev":h.PROBE_LINK},{"dst":"192.0.2.250","dev":h.PROBE_TUN}],
-         "routes6":[],"rules4":[{"priority":0,"src":"all","table":"local"},{"priority":32766,"src":"all","table":"main"}],"rules6":[]}
+       "routes4":[{"dst":h.PROBE_PEER_NET,"dev":h.PROBE_LINK},{"dst":"192.0.2.250","dev":h.PROBE_TUN}],
+       "routes6":[],"rules4":BASE_RULES,"rules6":[],"peers":{h.PROBE_LINK:nsid(0,"ingress")}}
+CONTROLLER={"nft":{"nftables":[]},"links":[{"ifname":"lo","link_type":"loopback"},veth(h.CONTROLLER_LINK,21,20,0)],
+            "routes4":[],"routes6":[],"rules4":BASE_RULES,"rules6":[],
+            "peers":{h.CONTROLLER_LINK:nsid(0,"ingress")}}
+
 
 def manifest_data():
     m={"version":1,"enabled":True,"deployment_id":"synthetic-lab","boot_id":BOOT,
@@ -31,6 +43,7 @@ def manifest_data():
        "roles":{n:{"pid":100+i,"start_ticks":1000+i,"exe_sha256":"a"*64}
                 for i,n in enumerate(h.ROLES)},
        "steering_sha256":h.sha(STEERING),"probe_network_sha256":h.sha(PROBE),
+       "controller_network_sha256":h.sha(CONTROLLER),
        "configs":{"bridge":"b"*64,"relay":"c"*64},
        "key_sha256":hashlib.sha256(KEY).hexdigest()}
     return m,{"version":1,"key":KEY.hex()}
@@ -214,17 +227,23 @@ class RuntimeTests(unittest.TestCase):
         def cfg_hash(path):return m["configs"][next(n for n,v in h.CONFIGS.items() if v==path)]
         def start(pid):return next(v["start_ticks"] for v in m["roles"].values() if v["pid"]==pid)
         calls=[]
+        snapshots={"ingress":STEERING,"probe":PROBE,"controller":CONTROLLER}
+        overrides={}
         def query(argv,deadline):
             calls.append(argv)
-            if argv[3]==h.NAMESPACES["probe"].name:
-                if "link" in argv:return PROBE["links"]
-                if "route" in argv:return PROBE["routes6" if "-6" in argv else "routes4"]
-                if "rule" in argv:return PROBE["rules6" if "-6" in argv else "rules4"]
-            if argv[-1]==h.PROBE_PEER_LINK:return STEERING["proof_peer"]
-            if argv[-1]=="ruleset":return STEERING["nft"]
-            if "route" in argv:return STEERING["routes"]
-            if "rule" in argv:return STEERING["rules"]
-            raise AssertionError(argv)
+            role=next(n for n,v in h.NAMESPACES.items() if v.name==argv[3])
+            base=snapshots[role]
+            if argv[-1]=="ruleset":field="nft"
+            elif "list-id" in argv:
+                field="peers"
+                n=int(argv[-1])
+                target=next(rows for rows in base["peers"].values() if rows[0]["nsid"]==n)
+                return overrides.get((role,field),target)
+            elif "link" in argv:field="links"
+            elif "route" in argv:field="routes6" if "-6" in argv else "routes4"
+            elif "rule" in argv:field="rules6" if "-6" in argv else "rules4"
+            else:raise AssertionError(argv)
+            return overrides.get((role,field),base[field])
         with patch.object(h,"boot_id",return_value=BOOT),patch.object(h,"trusted_root_path"), \
              patch.object(h,"ns_identity",side_effect=ns),patch.object(h,"process_start",side_effect=start), \
              patch.object(h,"process_cgroup",return_value=True),patch.object(runtime,"exe_hash",return_value="a"*64), \
@@ -233,18 +252,43 @@ class RuntimeTests(unittest.TestCase):
             result=runtime.observe()
             self.assertTrue(h.hex64(result["identity_hash"]))
             self.assertEqual(result["proof_pid"],m["roles"]["proof"]["pid"])
-            self.assertEqual(len(calls),9)
+            self.assertEqual(len(calls),22)
             for cmd in calls:
                 self.assertEqual(cmd[:3],[str(h.IP),"netns","exec"])
-                self.assertIn(cmd[3],(h.NAMESPACES["ingress"].name,h.NAMESPACES["probe"].name))
+                self.assertIn(cmd[3],tuple(v.name for v in h.NAMESPACES.values()))
             with patch.object(h,"fixed_file_hash",return_value="f"*64):
                 with self.assertRaises(h.HandoffError):runtime.observe()
             with patch.object(h,"process_start",return_value=1):
                 with self.assertRaises(h.HandoffError):runtime.observe()
             with patch.object(h,"bounded_query",return_value={"changed":True}):
                 with self.assertRaises(h.HandoffError):runtime.observe()
-            with patch.object(Path,"read_text",return_value="filter"):
-                with self.assertRaises(h.HandoffError):runtime.observe()
+            # Each previously omitted proof-critical table independently
+            # invalidates exact manifest, including both IP families.
+            for role,field,value in (
+                ("probe","nft",{"nftables":[{"rule":{"chain":"shortcut"}}]}),
+                ("controller","nft",{"nftables":[{"rule":{"chain":"shortcut"}}]}),
+                ("controller","routes4",[{"dst":"default","dev":h.CONTROLLER_LINK}]),
+                ("controller","routes6",[{"dst":"default","dev":h.CONTROLLER_LINK}]),
+                ("controller","rules4",[]),("controller","rules6",BASE_RULES),
+                ("controller","links",CONTROLLER["links"]+[{"ifname":"foreign"}]),
+                ("controller","peers",[{"nsid":0,"name":"foreign"}]),
+                ("ingress","routes6",[{"dst":"default","dev":"foreign"}]),
+                ("ingress","rules6",BASE_RULES),
+                ("probe","peers",[{"nsid":0,"name":"foreign"}]),
+                ("ingress","links",[]),
+            ):
+                with self.subTest(role=role,field=field):
+                    overrides[(role,field)]=value
+                    with self.assertRaises(h.HandoffError):runtime.observe()
+                    overrides.clear()
+            for role in ("ingress","relay","proof"):
+                pid=m["roles"][role]["pid"]
+                for family in ("ip_tables_names","ip6_tables_names"):
+                    def read_legacy(path, *args, **kwargs):
+                        if path==Path("/proc")/str(pid)/"net"/family:return "filter"
+                        raise FileNotFoundError
+                    with self.subTest(role=role,family=family),patch.object(Path,"read_text",read_legacy):
+                        with self.assertRaises(h.HandoffError):runtime.observe()
 
 
 class Runner(FakeRunner):
@@ -308,6 +352,56 @@ class TransactionProofTests(unittest.TestCase):
         rb=self.call("rollback_preview")
         self.assertEqual(self.call("rollback",**confirmed(rb))["revision"],3)
         self.assertEqual([x["revision"] for x in self.transport.seen],[1,2,3])
+
+    def test_durable_prepare_expiry_veto_no_runtime_write(self):
+        self.attested();p=self.call("preview",plan=B)
+        before=(self.path/"runtime.json").read_bytes()
+        original=self.store.write;writes=[]
+        def delayed(name,data):
+            writes.append(name)
+            original(name,data)   # actual file+directory fsync first
+            if name=="journal.json" and data["phase"]=="prepared":
+                self.clock.now+=h.LEASE_SECONDS+1
+        with patch.object(self.store,"write",side_effect=delayed):
+            self.error("handoff_unverified","apply",**confirmed(p))
+        self.assertEqual(writes,["candidate.json","journal.json"])
+        self.assertEqual(self.call("current")["revision"],1)
+        self.assertEqual((self.path/"runtime.json").read_bytes(),before)
+        self.assertNotIn(("start","runtime.json"),self.runner.events)
+        self.assertFalse((self.path/"journal.json").exists())
+        self.assertFalse(self.call("capabilities")["apply"])
+
+    def test_durable_prepare_identity_drift_veto_no_runtime_write(self):
+        self.attested();p=self.call("preview",plan=B)
+        before=(self.path/"runtime.json").read_bytes()
+        original=self.store.write;writes=[]
+        def changed(name,data):
+            writes.append(name);original(name,data)
+            if name=="journal.json":self.observer.data["identity_hash"]="f"*64
+        with patch.object(self.store,"write",side_effect=changed):
+            self.error("handoff_unverified","apply",**confirmed(p))
+        self.assertEqual(writes,["candidate.json","journal.json"])
+        self.assertEqual(self.call("current")["revision"],1)
+        self.assertEqual((self.path/"runtime.json").read_bytes(),before)
+        self.assertNotIn(("start","runtime.json"),self.runner.events)
+        self.assertFalse((self.path/"journal.json").exists())
+
+    def test_durable_prepare_ambiguous_owned_drift_retain_journal(self):
+        self.attested();p=self.call("preview",plan=B)
+        original=self.store.write
+        def changed(name,data):
+            original(name,data)
+            if name=="journal.json":
+                # Simulate concurrent uncooperative owner disk edit;
+                # controller must not remove prepared backup or restart.
+                original("runtime.json",self.policy.compile(C))
+        with patch.object(self.store,"write",side_effect=changed):
+            self.error("controller_unavailable","apply",**confirmed(p))
+        self.assertTrue((self.path/"journal.json").exists())
+        self.assertEqual(self.store.read("state.json")["revision"],1)
+        self.assertEqual(self.store.read("runtime.json"),self.policy.compile(C))
+        self.assertNotIn(("start","runtime.json"),self.runner.events)
+        self.assertFalse(self.call("capabilities")["apply"])
 
     def test_candidate_proof_failure_rolls_back_reproof(self):
         self.attested()

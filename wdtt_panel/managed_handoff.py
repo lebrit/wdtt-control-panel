@@ -33,6 +33,8 @@ PROBE_CONNECTOR = "managed-proof"
 PROBE_LINK = "qwdproof0"
 PROBE_TUN = "qwdprooftun0"
 PROBE_PEER_LINK = "qwdproofpeer0"
+CONTROLLER_LINK = "qwdctrl0"
+CONTROLLER_PEER_LINK = "qwdctrlpeer0"
 PROBE_PEER_NET = "198.18.11.0/30"
 PROOF_SOCKET = Path("/run/qwdtt-managed-proof/proof.sock")
 IP = Path("/usr/sbin/ip")
@@ -117,14 +119,15 @@ class Manifest:
     """Root-owned active handoff manifest; no request fields may supply this."""
     def __init__(self, value, key_data):
         exact(value, ("version","enabled","deployment_id","boot_id","namespaces",
-                      "roles","steering_sha256","probe_network_sha256","configs","key_sha256"))
+                      "roles","steering_sha256","probe_network_sha256","controller_network_sha256","configs","key_sha256"))
         exact(key_data, ("version","key"))
         if (type(value["version"]) is not int or value["version"] != VERSION or
                 value["enabled"] is not True or not isinstance(value["deployment_id"],str) or
                 not ID.fullmatch(value["deployment_id"]) or
                 type(key_data["version"]) is not int or key_data["version"] != VERSION or
                 not hex64(key_data["key"]) or not hex64(value["key_sha256"]) or
-                not hex64(value["steering_sha256"]) or not hex64(value["probe_network_sha256"])):
+                not hex64(value["steering_sha256"]) or not hex64(value["probe_network_sha256"]) or
+                not hex64(value["controller_network_sha256"])):
             fail()
         try:
             if str(uuid.UUID(value["boot_id"])) != value["boot_id"]:
@@ -262,10 +265,115 @@ def veth_identity(row, name):
     return row
 
 
+NET_FIELDS = ("nft","links","routes4","routes6","rules4","rules6","peers")
+PEER_LINKS = {
+    "ingress": {PROBE_PEER_LINK:"probe", CONTROLLER_PEER_LINK:"controller"},
+    "probe": {PROBE_LINK:"ingress"},
+    "controller": {CONTROLLER_LINK:"ingress"},
+}
+
+
+def checked_snapshot(value, role):
+    exact(value, NET_FIELDS)
+    if not isinstance(value["nft"],dict) or set(value["nft"])!={"nftables"} or not isinstance(value["nft"]["nftables"],list):
+        fail()
+    if not all(isinstance(row,dict) for row in value["nft"]["nftables"]):
+        fail()
+    for field in ("links","routes4","routes6","rules4","rules6"):
+        rows=value[field]
+        if not isinstance(rows,list) or not all(isinstance(row,dict) for row in rows):fail()
+    names=[row.get("ifname") for row in value["links"]]
+    if not all(isinstance(n,str) and n for n in names) or len(set(names))!=len(names):fail()
+    exact(value["peers"],PEER_LINKS[role])
+    for link,target in PEER_LINKS[role].items():
+        row=next((x for x in value["links"] if x.get("ifname")==link),None)
+        veth_identity(row,link)
+        observation=value["peers"][link]
+        # Targeted kernel RTM_GETNSID mapping links peer ifindex to the exact
+        # named namespace, not just two coincidentally matching ifindices.
+        if (not isinstance(observation,list) or len(observation)!=1 or not isinstance(observation[0],dict) or
+                type(observation[0].get("nsid")) is not int or
+                observation[0]!={"nsid":row["link_netnsid"],"name":NAMESPACES[target].name}):
+            fail()
+    return value
+
+
+def namespace_snapshot(role, deadline):
+    if role not in NAMESPACES:
+        fail()
+    prefix=[str(IP),"netns","exec",NAMESPACES[role].name]
+    value={
+        "nft":normalize_nft(bounded_query(prefix+[str(NFT),"-j","list","ruleset"],deadline)),
+        "links":bounded_query(prefix+[str(IP),"-j","-d","link","show"],deadline),
+        "routes4":bounded_query(prefix+[str(IP),"-j","route","show","table","all"],deadline),
+        "routes6":bounded_query(prefix+[str(IP),"-6","-j","route","show","table","all"],deadline),
+        "rules4":bounded_query(prefix+[str(IP),"-j","rule","show"],deadline),
+        "rules6":bounded_query(prefix+[str(IP),"-6","-j","rule","show"],deadline),
+        "peers":{},
+    }
+    if not isinstance(value["links"],list):fail()
+    for link in PEER_LINKS[role]:
+        rows=[x for x in value["links"] if isinstance(x,dict) and x.get("ifname")==link]
+        if len(rows)!=1:fail()
+        row=veth_identity(rows[0],link)
+        # nsid comes from live kernel metadata, is strictly nonnegative int,
+        # and is only a targeted read of one known expected namespace peer.
+        if row["link_netnsid"]>2**31-1:fail()
+        value["peers"][link]=bounded_query(prefix+[str(IP),"-j","netns","list-id","nsid",str(row["link_netnsid"])],deadline)
+    return checked_snapshot(value,role)
+
+
+def check_standard_rules(value):
+    standard={0:"local",32766:"main",32767:"default"}
+    for family,rows in ((4,value["rules4"]),(6,value["rules6"])):
+        seen=set()
+        for r in rows:
+            if (not isinstance(r,dict) or set(r)-{"priority","src","table","protocol"} or
+                    r.get("src","all")!="all" or type(r.get("priority")) is not int or r["priority"] not in standard or standard.get(r["priority"])!=r.get("table") or
+                    r.get("priority") in seen):fail()
+            seen.add(r["priority"])
+        if (family==4 or value["routes6"]) and not {0,32766}<=seen:fail()
+
+
+def checked_controller_network(value):
+    checked_snapshot(value,"controller")
+    links={r["ifname"]:r for r in value["links"]}
+    if set(links)!={"lo",CONTROLLER_LINK} or links["lo"].get("link_type")!="loopback":
+        fail()
+    veth_identity(links[CONTROLLER_LINK],CONTROLLER_LINK)
+    # Narrow dedicated controller namespace only. A route may be local or
+    # use the reviewed veth but no alternative interface or opaque nexthop.
+    for field in ("routes4","routes6"):
+        for r in value[field]:
+            if (not isinstance(r,dict) or r.get("dev") not in ("lo",CONTROLLER_LINK) or
+                    set(r)&{"multipath","nexthops","nhid","encap","via","newdst"} or
+                    r.get("type","unicast") not in ("unicast","local","broadcast","multicast")):
+                fail()
+            if r.get("gateway") is not None and r.get("dev")!=CONTROLLER_LINK:
+                fail()
+            if r.get("type")=="local":
+                try:
+                    network=ipaddress.ip_network(r["dst"],strict=True)
+                except (KeyError,ValueError,TypeError):
+                    fail()
+                if network.version==4 and ipaddress.IPv4Address(PROBE_ADDRESS.split("/")[0]) in network:
+                    fail()
+    check_standard_rules(value)
+    return value
+
+
+def reject_legacy(pid):
+    proc=Path("/proc")/str(pid)/"net"
+    for name in ("ip_tables_names","ip6_tables_names"):
+        try:
+            if (proc/name).read_text().strip():fail()
+        except FileNotFoundError:
+            pass
+
+
 def checked_probe_network(value):
     """Narrow controlled RAW client shape; reject ambiguous extra paths."""
-    exact(value,("links","routes4","routes6","rules4","rules6"))
-    if not all(isinstance(value[k],list) for k in value):fail()
+    checked_snapshot(value,"probe")
     names=[row.get("ifname") for row in value["links"] if isinstance(row,dict)]
     if (len(names)!=len(value["links"]) or not all(isinstance(n,str) for n in names)
             or sorted(names)!=sorted(("lo",PROBE_LINK,PROBE_TUN))):fail()
@@ -308,19 +416,11 @@ def checked_probe_network(value):
                 not set(r)-{"dst","dev","type","table","protocol","scope","prefsrc","metric","flags","pref"}):
             continue
         fail()
-    standard={0:"local",32766:"main",32767:"default"}
-    for family,rows in ((4,value["rules4"]),(6,value["rules6"])):
-        seen=set()
-        for r in rows:
-            if (not isinstance(r,dict) or set(r)-{"priority","src","table","protocol"} or
-                    r.get("src","all")!="all" or type(r.get("priority")) is not int or r["priority"] not in standard or standard.get(r["priority"])!=r.get("table") or
-                    r.get("priority") in seen):fail()
-            seen.add(r["priority"])
-        if (family==4 or value["routes6"]) and not {0,32766}<=seen:fail()
+    check_standard_rules(value)
     return value
 
 class RuntimeIdentity:
-    """Production observer; fixed known roles and exact ingress namespace only."""
+    """Production observer of exactly three proof-critical named namespaces."""
     def __init__(self, store, manifest):
         self.store,self.manifest=store,manifest
         self.exe_cache={}
@@ -365,47 +465,46 @@ class RuntimeIdentity:
                     self.exe_hash(pid)!=expected["exe_sha256"] or process_start(pid)!=expected["start_ticks"]):
                 fail()
             role_ids[name]=expected
-        # P1 observes nft-backed ingress only. Reject any legacy table that
-        # would be invisible in the nft snapshot; absent proc files mean no
-        # legacy table module, not permission to assume legacy rules.
-        ingress_proc=Path("/proc")/str(role_ids["ingress"]["pid"])/"net"
-        for name in ("ip_tables_names","ip6_tables_names"):
-            try:
-                if (ingress_proc/name).read_text().strip():fail()
-            except FileNotFoundError:
-                pass
+        # Legacy tables are invisible to nft JSON; refuse them in ALL
+        # proof-critical namespaces, not merely ingress.
+        ns_roles={"ingress":"ingress","controller":"relay","probe":"proof"}
+        for role in ns_roles.values():reject_legacy(role_ids[role]["pid"])
         configs={k:fixed_file_hash(v) for k,v in CONFIGS.items()}
         if configs!=m["configs"]:
             fail()
         trusted_root_path(IP);trusted_root_path(NFT)
         deadline=time.monotonic()+2
-        # The alias is fixed and its kernel namespace inode was verified.
-        prefix=[str(IP),"netns","exec",NAMESPACES["ingress"].name]
-        steering={
-            "nft":normalize_nft(bounded_query(prefix+[str(NFT),"-j","list","ruleset"],deadline)),
-            "routes":bounded_query(prefix+[str(IP),"-j","route","show","table","all"],deadline),
-            "rules":bounded_query(prefix+[str(IP),"-j","rule","show"],deadline),
-            "proof_peer":bounded_query(prefix+[str(IP),"-j","-d","link","show","dev",PROBE_PEER_LINK],deadline),
-        }
-        prefix=[str(IP),"netns","exec",NAMESPACES["probe"].name]
-        probe=checked_probe_network({
-            "links":bounded_query(prefix+[str(IP),"-j","-d","link","show"],deadline),
-            "routes4":bounded_query(prefix+[str(IP),"-j","route","show","table","all"],deadline),
-            "routes6":bounded_query(prefix+[str(IP),"-6","-j","route","show","table","all"],deadline),
-            "rules4":bounded_query(prefix+[str(IP),"-j","rule","show"],deadline),
-            "rules6":bounded_query(prefix+[str(IP),"-6","-j","rule","show"],deadline),
-        })
-        peers=steering["proof_peer"]
-        if not isinstance(peers,list) or len(peers)!=1:fail()
-        ingress_peer=veth_identity(peers[0],PROBE_PEER_LINK)
-        probe_peer=next(r for r in probe["links"] if r["ifname"]==PROBE_LINK)
-        if (ingress_peer["ifindex"]!=probe_peer["link_index"] or probe_peer["ifindex"]!=ingress_peer["link_index"]):fail()
+        # Full nft / IPv4+IPv6 routes / rules / links and targeted peer
+        # namespace IDs in every proof-critical namespace. No host query.
+        steering=namespace_snapshot("ingress",deadline)
+        probe=checked_probe_network(namespace_snapshot("probe",deadline))
+        controller=checked_controller_network(namespace_snapshot("controller",deadline))
+        ingress_links={r["ifname"]:r for r in steering["links"]}
+        for peer,local,network in ((PROBE_PEER_LINK,PROBE_LINK,probe),
+                                   (CONTROLLER_PEER_LINK,CONTROLLER_LINK,controller)):
+            peer_row=veth_identity(ingress_links.get(peer),peer)
+            local_row=next(r for r in network["links"] if r["ifname"]==local)
+            if (peer_row["ifindex"]!=local_row["link_index"] or local_row["ifindex"]!=peer_row["link_index"]):fail()
+        for role in ns_roles.values():reject_legacy(role_ids[role]["pid"])
         if (sha(steering)!=m["steering_sha256"] or sha(probe)!=m["probe_network_sha256"] or
+                sha(controller)!=m["controller_network_sha256"] or
                 any(ns_identity(path)!=actual[name] for name,path in NAMESPACES.items()) or
                 any(process_start(expected["pid"])!=expected["start_ticks"] for expected in role_ids.values())):
             fail()
+        # Verify process namespace/cgroup again after the network queries,
+        # not just start time; no role may move across a proof boundary.
+        for name,(unit,ns) in ROLES.items():
+            pid=role_ids[name]["pid"]
+            if (not process_cgroup(pid,unit) or ns_identity(Path("/proc")/str(pid)/"ns/net")!=actual[ns] or
+                    self.exe_hash(pid)!=role_ids[name]["exe_sha256"]):
+                fail()
+        if (sha(self.store.read("handoff.json"))!=self.manifest.manifest_hash or
+                sha(self.store.read("handoff-key.json"))!=self.manifest.key_hash or boot_id()!=m["boot_id"] or
+                {k:fixed_file_hash(v) for k,v in CONFIGS.items()}!=configs):
+            fail()
         identity=sha({"manifest":self.manifest.manifest_hash,"namespaces":actual,
-                      "roles":role_ids,"configs":configs,"steering":m["steering_sha256"],"probe":m["probe_network_sha256"]})
+                      "roles":role_ids,"configs":configs,"steering":m["steering_sha256"],
+                      "probe":m["probe_network_sha256"],"controller":m["controller_network_sha256"]})
         return {"identity_hash":identity,"proof_pid":role_ids["proof"]["pid"],"boot_id":m["boot_id"]}
 
 
