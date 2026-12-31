@@ -289,7 +289,13 @@ class NativeAdminClient:
                 if len(raw) > MAX_RESPONSE:
                     raise bad_response()
             try:
-                result = json.loads(raw)
+                def unique_object(pairs):
+                    result = {}
+                    for key, value in pairs:
+                        if key in result: raise ValueError("Duplicate response key")
+                        result[key] = value
+                    return result
+                result = json.loads(raw, object_pairs_hook=unique_object)
                 # The native API should never return its admin token. Fail closed
                 # if a malformed upstream echoes it in a field.
                 if not isinstance(result, dict) or token in json.dumps(result, ensure_ascii=False):
@@ -394,11 +400,13 @@ class AttachedAdmin:
     @staticmethod
     def _device_ids(entry: dict[str, Any]) -> list[str]:
         values = entry.get("device_ids")
-        if values is None:
-            return []
+        # Absent/unknown is not an authoritative empty set. Duplicate raw IDs
+        # are a malformed upstream response, not something to normalize away.
         if not isinstance(values, list) or not all(isinstance(v, str) and 1 <= len(v) <= 4096 for v in values):
             raise bad_response()
-        return list(dict.fromkeys(values))
+        if len(set(values)) != len(values):
+            raise bad_response()
+        return values
 
     @staticmethod
     def _safe_label(value: Any, secrets: list[str]) -> str:
@@ -458,6 +466,8 @@ class AttachedAdmin:
         passwords = [self._secret(r.get("password")) for r in entries]
         if len(set(passwords)) != len(passwords):
             raise bad_response()
+        for entry in entries:
+            self._device_ids(entry)
         return entries
 
     def list_users(self) -> dict[str, Any]:
@@ -564,11 +574,26 @@ class AttachedAdmin:
             if target is None:
                 raise AttachedError(404, "device_not_found", "Attached device not found")
             form["device_id"] = target
+            expected_devices = set(self._device_ids(entry)) - {target}
         response = self.native.request(action, form)
         if action == "delete":
             if response.get("success") is not True:
                 raise bad_response()
             return {"id": uid, "deleted": True}
+        if action == "unbind-device":
+            # Never repeat the write. A receipt without authoritative IDs may
+            # be verified with one read-only list; any discrepancy is unknown.
+            try:
+                if response.get("password") is not None and not hmac.compare_digest(self._secret(response["password"]), password):
+                    raise bad_response()
+                if response.get("device_ids") is None:
+                    response, records = self._find(uid)
+                if (not hmac.compare_digest(self._secret(response.get("password")), password)
+                        or set(self._device_ids(response)) != expected_devices):
+                    raise bad_response()
+                return self._view(response, records)
+            except AttachedError:
+                raise AttachedError(502, "native_outcome_unknown", "Native device unbind not confirmed; refresh before retrying") from None
         if not hmac.compare_digest(self._secret(response.get("password")), password):
             raise bad_response()
         return self._view(response, records)

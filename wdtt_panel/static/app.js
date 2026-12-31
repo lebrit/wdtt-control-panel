@@ -1822,7 +1822,7 @@
   }
 
   // Probe only the panel. Never start the privileged workflows on an ambiguous response.
-  async function attachedRequest(route, body) {
+  async function attachedRequest(route, body, receiptClock = null) {
     const init = {cache:"no-store", redirect:"error", headers:{Accept:"application/json"}};
     if (AbortSignal.timeout) init.signal = AbortSignal.timeout(15000);
     if (body) {
@@ -1833,6 +1833,14 @@
     }
     const response = await fetch(`${BASE}api/attached/${route}`, init);
     const data = await response.json();
+    if (receiptClock !== null) {
+      // Same-origin HTTPS panel/WSGI Date, not a local browser wall clock.
+      // An absent/malformed Date is deliberately not substituted with Date.now.
+      const date = response.headers.get("Date");
+      const parsed = typeof date === "string" && /^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(date) ? Date.parse(date) : NaN;
+      receiptClock.serverDate = parsed;
+      receiptClock.endMono = performance.now();
+    }
     if (route === "capabilities" && response.status === 404 && data.error === "API endpoint не найден" &&
         Object.keys(data).length === 1) return null;
     if (!response.ok || data.ok !== true || !data.result || typeof data.result !== "object") {
@@ -2414,15 +2422,22 @@
     }
 
     // A successful HTTP envelope alone is not evidence that the intended mutation committed.
-    function verifyReceipt(action, payload, receipt, knownIds, requestWall) {
+    function verifyReceipt(action, payload, receipt, knownIds, requestClock) {
       if (!receipt || !opaqueId(receipt.id)) throw new Error("Unconfirmed mutation receipt");
       if (action === "create" || action === "update") {
         if ("days" in payload) {
           // Native returns expiry, not requested days. Accept the request interval
           // plus bounded clock skew; larger discrepancies require reconciliation.
           const seconds = payload.days * 86400, skew = 300;
-          const earliest = Math.floor(requestWall/1000) + seconds - skew;
-          const latest = Math.floor(Date.now()/1000) + seconds + skew;
+          const elapsed = requestClock?.endMono - requestClock?.startMono;
+          const serverDate = requestClock?.serverDate;
+          // Date is second-resolution and emitted after processing. The only
+          // request allowance is bounded monotonic duration, never wallet/device
+          // wall-clock jumps. Native clock can differ by at most 5 minutes.
+          if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed > 30000 || !Number.isFinite(serverDate)) throw new Error("Unconfirmed server clock");
+          const serverSeconds = Math.floor(serverDate/1000);
+          const earliest = serverSeconds + seconds - skew - Math.ceil(elapsed/1000) - 1;
+          const latest = serverSeconds + seconds + skew + 1;
           if (!Number.isSafeInteger(payload.days) || !count(receipt.expires_at) ||
               !Number.isFinite(earliest) || !Number.isFinite(latest) || receipt.expires_at < earliest ||
               receipt.expires_at > latest || receipt.expires_at <= 0) throw new Error("Unconfirmed expiry receipt");
@@ -2460,10 +2475,10 @@
       buttons.forEach(button => button.disabled = true);
       message.textContent = "Сохраняем…";
       try {
-        const requestWall = Date.now();
+        const requestClock = {startMono:performance.now()};
         const knownIds = new Set(users.map(user=>user.id));
-        const receipt = await attachedRequest("users/" + action, payload);
-        verifyReceipt(action,payload,receipt,knownIds,requestWall);
+        const receipt = await attachedRequest("users/" + action, payload,requestClock);
+        verifyReceipt(action,payload,receipt,knownIds,requestClock);
         if (generation === current) {
           close();
           toast("Изменения сохранены");
@@ -2565,9 +2580,9 @@
         for (const operation of plan) {
           if (!managementAllows(operation.action)) throw new Error("management_stale");
           update(`Выполняется ${done+1} из ${plan.length}…`);
-          const requestWall = Date.now();
-          const receipt = await attachedRequest("users/" + operation.action, operation.payload);
-          verifyReceipt(operation.action,operation.payload,receipt,knownIds,requestWall);
+          const requestClock = {startMono:performance.now()};
+          const receipt = await attachedRequest("users/" + operation.action, operation.payload,requestClock);
+          verifyReceipt(operation.action,operation.payload,receipt,knownIds,requestClock);
           done++;
         }
         selected.clear();

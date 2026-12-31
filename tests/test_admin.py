@@ -321,6 +321,44 @@ class AdminDatabaseTests(unittest.TestCase):
         self.assertEqual((self.xray_assets / "geoip.dat").read_bytes(),b"geoip.dat")
         self.assertEqual((self.xray_assets / "geosite.dat").read_bytes(),b"geosite.dat")
 
+    def test_geofiles_raw_partial_empty_duplicate_rejected_before_fetch(self):
+        pair = admin.default_xray_settings()["geofiles"]
+        for malformed in (None, [], [pair[0]], [pair[0], pair[0], pair[1]], [pair[0], {**pair[1], "filename":"geoip.dat"}]):
+            with self.subTest(malformed=malformed):
+                saved = admin.default_xray_settings()
+                if malformed is None:
+                    saved.pop("geofiles")
+                else:
+                    saved["geofiles"] = malformed
+                admin.save_private_json(self.xray_settings, saved)
+                self.assertEqual(admin.load_xray_settings()["geofiles"], malformed if malformed is not None else [])
+                with mock.patch.object(admin,"geo_fetch") as fetch:
+                    with self.assertRaises(admin.ValidationError): admin.xray_refresh_geofile({"tag":"geoip"})
+                    result = admin.xray_refresh_auto_geofiles({"force":True})
+                    self.assertTrue(result["errors"])
+                    fetch.assert_not_called()
+                self.assertEqual(admin.read_private_json(self.xray_settings), saved)
+
+    def test_cascade_existing_pair_no_forced_fetch_or_locked_oneshot(self):
+        settings = admin.default_xray_settings(); settings["enabled"] = True
+        for item in settings["geofiles"]: item["auto_update"] = False
+        admin.save_private_json(self.xray_settings, settings)
+        self.xray_assets.mkdir(mode=0o700)
+        for name in admin.GEO_NAMES: (self.xray_assets/name).write_bytes(b"valid test asset")
+        routing = {"enabled":True, "eu_vless_uri":"vless://00000000-0000-4000-8000-000000000000@eu.example.com:443?type=tcp&security=tls&sni=eu.example.com"}
+        ok = subprocess.CompletedProcess([],0,"","")
+        with mock.patch.object(admin,"SKIP_SYSTEMD",False), mock.patch.object(admin.shutil,"which",return_value="xray"), mock.patch.object(admin,"run",return_value=ok) as run, mock.patch.object(admin,"persist_xray_configuration") as persist, mock.patch.object(admin,"xray_refresh_auto_geofiles") as refresh, mock.patch.object(admin,"cascade_apply_rules") as apply, mock.patch.object(admin,"cascade_remove_rules") as remove, mock.patch.object(admin,"cascade_status",return_value={"ok":True}):
+            admin.cascade_save(routing)
+            refresh.assert_not_called(); persist.assert_called_once(); apply.assert_called_once()
+            self.assertEqual(run.call_args.args[0],["systemctl","enable",admin.XRAY_CASCADE_SERVICE])
+            admin.cascade_save({"enabled":False})
+            self.assertEqual(run.call_args.args[0],["systemctl","disable",admin.XRAY_CASCADE_SERVICE]); remove.assert_called_once()
+            run.reset_mock(); apply.reset_mock(); remove.reset_mock()
+            admin.apply_restored_services({"enabled":False},{"enabled":True})
+            self.assertTrue(any(c.args[0] == ["systemctl","enable",admin.XRAY_CASCADE_SERVICE] for c in run.call_args_list))
+            self.assertFalse(any("--now" in c.args[0] for c in run.call_args_list))
+            apply.assert_called_once()
+
     def test_interrupted_geo_transaction_restores_both_and_settings(self):
         self.xray_assets.mkdir(mode=0o700)
         settings=admin.default_xray_settings();admin.save_private_json(self.xray_settings,settings)

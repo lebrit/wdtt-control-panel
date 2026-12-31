@@ -56,10 +56,35 @@ async function run(){
   assert.deepEqual(posts.map(s=>s.split("/").at(-1)),["unbind-device","unbind-device","create","create","deactivate","deactivate","activate","activate","delete","delete"]);
   const native=await service.counts();
   assert.equal(native.users,3);assert.deepEqual(native.operations,["unbind-device","unbind-device","passwords","passwords","deactivate","deactivate","activate","activate","delete","delete"]);
+  // A forward browser wall-clock jump must not widen a 30-day receipt into 31 days.
+  // The actual WSGI/native fixture receives one synthetic create; we alter only its
+  // receipt and advance the browser clock while that response is in transit.
+  await p.route("**/api/attached/users/create",async route=>{
+    const upstream=await route.fetch();const body=await upstream.json();
+    body.result.expires_at+=86400;
+    await p.evaluate(()=>{const original=Date.now.bind(Date);Date.now=()=>original()+86400000});
+    await route.fulfill({response:upstream,json:body});
+  });
+  await p.click("#q-bulk-create");await p.fill("[name=prefix]","Clock jump");await p.fill("[name=quantity]","2");await p.fill("[name=days]","30");await p.fill("[name=max_devices]","2");await p.click("#q-content form button");
+  await p.waitForFunction(()=>document.querySelector("#q-bulk-result").textContent.includes("0 из 2"));
+  const afterClock=await service.counts();assert.equal(afterClock.users,4);assert.equal(afterClock.operations.length,native.operations.length+1);
+  assert.equal(posts.filter(s=>s.endsWith("/create")).length,3);assert.equal(afterClock.operations.at(-1),"passwords");
+  await p.reload();await p.waitForFunction(()=>document.querySelector("#q-count")?.textContent?.trim()==="4");
+  await p.unroute("**/api/attached/users/create");
+  // A correct expiry still needs an authoritative server Date. The synthetic
+  // response intentionally omits it; the second write must not be sent.
+  await p.route("**/api/attached/users/create",async route=>{
+    const upstream=await route.fetch();const body=await upstream.json();
+    await route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(body),headers:{"cache-control":"no-store"}});
+  });
+  await p.click("#q-bulk-create");await p.fill("[name=prefix]","No server date");await p.fill("[name=quantity]","2");await p.fill("[name=days]","30");await p.fill("[name=max_devices]","2");await p.click("#q-content form button");
+  await p.waitForFunction(()=>document.querySelector("#q-bulk-result").textContent.includes("0 из 2"));
+  const afterNoDate=await service.counts();assert.equal(afterNoDate.users,5);assert.equal(afterNoDate.operations.length,afterClock.operations.length+1);
+  await p.unroute("**/api/attached/users/create");await p.reload();await p.waitForFunction(()=>document.querySelector("#q-count")?.textContent?.trim()==="5");
   await p.click("a[href='#overview']");await p.waitForSelector("#q-telemetry:visible");assert.deepEqual(await p.locator("#q-telemetry-resources b").allTextContents(),["25%","50%","75%"]);
   assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);assert(!(await p.content()).includes("SYNTHETIC-DEMO")&&!(await p.content()).includes("SYNTHETIC-diag-shared"));
   assert.deepEqual(errors,[]);assert.deepEqual(external,[]);
-  console.log("Integrated WSGI+TLS-native bulk and optional telemetry PASS: 10 confirmed synthetic writes, 3 original rows, no overflow/external/page errors.");
+  console.log("Integrated WSGI+TLS-native bulk and optional telemetry PASS: 10 confirmed synthetic writes, forward-clock false expiry and missing server Date each paused after one request, no overflow/external/page errors.");
   await c.close();
  }finally{if(browser)await browser.close();await service.stop()}
 }

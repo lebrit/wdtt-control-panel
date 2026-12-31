@@ -1564,13 +1564,13 @@ def apply_restored_services(xray: dict[str, Any], cascade: dict[str, Any]) -> li
             warnings.append(str(exc))
 
     if cascade.get("enabled"):
-        if apply(["systemctl", "enable", "--now", XRAY_CASCADE_SERVICE], "Не удалось включить каскад RU → EU"):
+        if apply(["systemctl", "enable", XRAY_CASCADE_SERVICE], "Не удалось включить каскад RU → EU"):
             try:
                 cascade_apply_rules({})
             except AdminError as exc:
                 warnings.append(str(exc))
     else:
-        apply(["systemctl", "disable", "--now", XRAY_CASCADE_SERVICE], "Не удалось выключить каскад RU → EU")
+        apply(["systemctl", "disable", XRAY_CASCADE_SERVICE], "Не удалось выключить каскад RU → EU")
         try:
             cascade_remove_rules({})
         except AdminError as exc:
@@ -2661,8 +2661,13 @@ def load_xray_settings() -> dict[str, Any]:
             saved = json.loads(XRAY_SETTINGS.read_text(encoding="utf-8"))
             if isinstance(saved, dict):
                 settings.update(saved)
+                # Missing/malformed stored GeoFiles must not become an active
+                # pair as a side effect of unrelated route/WARP saves.
+                settings["geofiles"] = saved.get("geofiles", [])
+            else:
+                settings["geofiles"] = []
         except (OSError, json.JSONDecodeError):
-            pass
+            settings["geofiles"] = []
     settings["mode"] = settings.get("mode") if settings.get("mode") in {"managed", "raw"} else "managed"
     settings["log_level"] = str(settings.get("log_level") or "warning")
     settings["access_log"] = bool(settings.get("access_log", False))
@@ -2677,19 +2682,10 @@ def load_xray_settings() -> dict[str, Any]:
         settings[key] = settings.get(key) if isinstance(settings.get(key), list) else []
     settings["raw_config"] = str(settings.get("raw_config") or "")
 
-    defaults = {item["tag"]: item for item in default_xray_settings()["geofiles"]}
-    saved_files = {
-        str(item.get("tag")): item for item in settings["geofiles"] if isinstance(item, dict) and item.get("tag")
-    }
-    for tag, default in defaults.items():
-        saved = saved_files.get(tag)
-        if saved and str(saved.get("url") or "") == LEGACY_XRAY_GEOFILE_URLS.get(tag):
-            saved_files[tag] = {**saved, "url": default["url"], "update_interval": "6h", "updated_at": 0}
-    settings["geofiles"] = [
-        {**item, **saved_files.pop(tag, {})} for tag, item in defaults.items()
-    ] + list(saved_files.values())
+    # Do not silently fill, normalize or switch stored catalog rows. A new
+    # installation still receives the default pair; old/incomplete settings
+    # require the operator's explicit source selection before downloading.
     return settings
-
 
 def normalize_xray_geofiles(value: Any) -> list[dict[str, Any]]:
     if not isinstance(value, list) or len(value) > 32:
@@ -3203,8 +3199,11 @@ def xray_status(payload: dict[str, Any]) -> dict[str, Any]:
             logs = journal.stdout.splitlines()
     files = []
     for item in settings["geofiles"]:
+        if not isinstance(item, dict) or not isinstance(item.get("filename"), str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", item["filename"]) or item["filename"] in {".", ".."}:
+            continue
         path = XRAY_ASSETS / item["filename"]
-        files.append({**item, "available": path.is_file(), "size": path.stat().st_size if path.is_file() else 0})
+        available = path.is_file() and not path.is_symlink()
+        files.append({**item, "available": available, "size": path.stat().st_size if available else 0})
     return {
         "settings": settings,
         "active": active,
@@ -3736,7 +3735,7 @@ def xray_geofiles_settings(payload: dict[str, Any]) -> dict[str, Any]:
     settings = load_xray_settings()
     items = []
     for tag in ("geoip", "geosite"):
-        old = next((item for item in settings["geofiles"] if item.get("tag") == tag), {})
+        old = next((item for item in settings["geofiles"] if isinstance(item,dict) and item.get("tag") == tag), {})
         url = GEO_CATALOG[payload["source"]] + f"{tag}.dat"
         same = old.get("url") == url
         items.append({"tag": tag, "filename": f"{tag}.dat", "url": url, "enabled": True,
@@ -3744,7 +3743,7 @@ def xray_geofiles_settings(payload: dict[str, Any]) -> dict[str, Any]:
                       "updated_at": old.get("updated_at", 0) if same else 0,
                       "sha256": old.get("sha256", "") if same else "", "revision": old.get("revision", "") if same else ""})
     # Keep expert entries, but our downloader never fetches their arbitrary URLs.
-    settings["geofiles"] = items + [item for item in settings["geofiles"] if item.get("tag") not in {"geoip", "geosite"}]
+    settings["geofiles"] = items + [item for item in settings["geofiles"] if isinstance(item,dict) and item.get("tag") not in {"geoip", "geosite"}]
     save_private_json(XRAY_SETTINGS, settings)
     return {"saved": True, "geofiles": items, "downloaded": False, "recovery_ready": geo_recovery_ready()}
 
@@ -3961,14 +3960,57 @@ def geo_begin_transaction():
     return files
 
 
+def stored_geo_pair(value):
+    """Validate the raw persisted list before any display defaults/deduplication."""
+    if not isinstance(value, list) or not value or len(value) > 32:
+        raise ValidationError("Both GeoIP and GeoSite must be explicitly configured")
+    tags = set()
+    standard = []
+    for item in value:
+        if not isinstance(item, dict) or not isinstance(item.get("tag"), str) or item["tag"] in tags:
+            raise ValidationError("Malformed or duplicate GeoFile tag")
+        tag = item["tag"]
+        tags.add(tag)
+        if tag in {"geoip", "geosite"}:
+            if item.get("filename") != f"{tag}.dat" or not isinstance(item.get("url"), str) or not item["url"]:
+                raise ValidationError("Incomplete GeoFile catalog pair")
+            if type(item.get("enabled")) is not bool or type(item.get("auto_update")) is not bool:
+                raise ValidationError("GeoFile activation and auto-update must be explicit")
+            standard.append(item)
+        elif item.get("filename") in {"geoip.dat", "geosite.dat"}:
+            raise ValidationError("Duplicate standard GeoFile filename")
+    if {item["tag"] for item in standard} != {"geoip", "geosite"}:
+        raise ValidationError("Both GeoIP and GeoSite must be explicitly configured")
+    return standard
+
+
+def load_stored_geo_settings():
+    # Validate raw on-disk input, including duplicate JSON keys, separately
+    # from normal settings loading. No download may invent a missing partner.
+    def unique_object(pairs):
+        data = {}
+        for key, value in pairs:
+            if key in data: raise ValueError("Duplicate GeoFile configuration key")
+            data[key] = value
+        return data
+    try:
+        if XRAY_SETTINGS.is_symlink() or XRAY_SETTINGS.absolute().resolve() != XRAY_SETTINGS.absolute():
+            raise ValueError("Unsafe settings path")
+        raw = json.loads(XRAY_SETTINGS.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise ValidationError("Save a valid GeoFile pair explicitly before updating") from exc
+    if not isinstance(raw, dict):
+        raise ValidationError("Invalid stored GeoFile configuration")
+    stored_geo_pair(raw.get("geofiles"))
+    return {**load_xray_settings(), "geofiles": raw["geofiles"]}
+
+
 def geo_catalog_pair(settings, automatic=False):
-    standard = [item for item in settings["geofiles"] if item.get("tag") in {"geoip", "geosite"}]
-    if len(standard) != 2 or {item.get("tag") for item in standard} != {"geoip", "geosite"}:
-        raise ValidationError("Both GeoIP and GeoSite catalog files must be configured")
+    standard = stored_geo_pair(settings.get("geofiles"))
     urls = [geofile_catalog_url(item) for item in standard]
     if urls[0].rsplit("/", 1)[0] != urls[1].rsplit("/", 1)[0] or not all(item.get("enabled", True) for item in standard):
         raise ValidationError("GeoIP and GeoSite must be enabled from the same catalog")
-    if automatic and not all(item.get("auto_update") for item in standard):
+    if automatic and not all(item.get("auto_update") is True for item in standard):
         raise ValidationError("Automatic updates require both GeoIP and GeoSite enabled for auto update")
     return standard
 
@@ -3984,8 +4026,9 @@ def geo_recovery_ready():
 def refresh_geo_batch(settings, items):
     if not items:
         return []
-    if len(items) != 2 or {item.get("tag") for item in items} != {"geoip", "geosite"}:
-        raise ValidationError("GeoFile refresh requires the complete catalog pair")
+    standard = stored_geo_pair(settings.get("geofiles"))
+    if len(items) != 2 or {item.get("tag") for item in items} != {"geoip", "geosite"} or any(item not in standard for item in items):
+        raise ValidationError("GeoFile refresh requires the complete stored catalog pair")
     if XRAY_SERVICE != "wdtt-xray.service" or (not SKIP_SYSTEMD and not shutil.which("xray")):
         raise ValidationError("GeoFile update requires dedicated WDTT Xray")
     if not geo_recovery_ready():
@@ -4062,20 +4105,21 @@ def xray_refresh_geofile(payload: dict[str, Any]) -> dict[str, Any]:
     tag = xray_tag(payload.get("tag"), "tag GeoFile")
     if tag not in {"geoip", "geosite"}: raise ValidationError("Unknown catalog GeoFile")
     recover_geo_before_use()
-    settings = load_xray_settings()
+    settings = load_stored_geo_settings()
     refreshed = refresh_geo_batch(settings, geo_catalog_pair(settings))
     return next(item for item in refreshed if item["tag"] == tag)
 
 
 def xray_refresh_auto_geofiles(payload: dict[str, Any]) -> dict[str, Any]:
     recover_geo_before_use()
-    settings = load_xray_settings()
-    if not payload.get("force") and not any(item.get("tag") in {"geoip","geosite"} and item.get("enabled",True) and item.get("auto_update") and int(item.get("updated_at") or 0) + interval_seconds(str(item.get("update_interval") or "1d")) <= int(time.time()) for item in settings["geofiles"]):
-        return {"refreshed": [], "errors": []}
     try:
-        refreshed = refresh_geo_batch(settings, geo_catalog_pair(settings, automatic=not payload.get("force")))
+        settings = load_stored_geo_settings()
+        pair = stored_geo_pair(settings["geofiles"])
+        if payload.get("force") is not True and not any(item["enabled"] and item["auto_update"] and int(item.get("updated_at") or 0) + interval_seconds(str(item.get("update_interval") or "1d")) <= int(time.time()) for item in pair):
+            return {"refreshed": [], "errors": []}
+        refreshed = refresh_geo_batch(settings, geo_catalog_pair(settings, automatic=payload.get("force") is not True))
         return {"refreshed": refreshed, "errors": []}
-    except (ValidationError, AdminError, OSError, subprocess.TimeoutExpired) as exc:
+    except (ValidationError, AdminError, OSError, subprocess.TimeoutExpired, ValueError, TypeError) as exc:
         return {"refreshed": [], "errors": [{"tag": "catalog", "error": str(exc)}]}
 
 
@@ -4277,20 +4321,30 @@ def cascade_status(payload: dict[str, Any]) -> dict[str, Any]:
 
 def cascade_save(payload: dict[str, Any]) -> dict[str, Any]:
     routing = normalize_xray_cascade_settings(payload)
-    if routing["enabled"]:
-        refreshed = xray_refresh_auto_geofiles({"force": True})
-        if refreshed["errors"]:
-            raise AdminError(f"Не удалось обновить GeoFiles: {refreshed['errors'][0]['tag']}")
     xray_settings = load_xray_settings()
     if routing["enabled"]:
-        required_geofiles = {"geoip.dat", "geosite.dat"}
-        available_geofiles = {
-            str(item.get("filename"))
-            for item in xray_settings["geofiles"]
-            if item.get("enabled", True) and (XRAY_ASSETS / str(item.get("filename") or "")).is_file()
-        }
-        if not required_geofiles.issubset(available_geofiles):
-            raise ValidationError("Для каскада включите и обновите GeoIP и GeoSite")
+        xray_settings = load_stored_geo_settings()
+        pair = stored_geo_pair(xray_settings["geofiles"])
+        if not all(item["enabled"] for item in pair):
+            raise ValidationError("Enable both GeoIP and GeoSite before applying cascade")
+        if payload.get("refresh_geofiles") is True:
+            refreshed = xray_refresh_auto_geofiles({"force": True})
+            if refreshed["errors"]:
+                raise AdminError("GeoFile refresh failed; existing configuration kept")
+            xray_settings = load_stored_geo_settings()
+            pair = stored_geo_pair(xray_settings["geofiles"])
+        # Installed legacy assets remain usable even when automatic updates are
+        # disabled or the new recovery hook is not installed. No forced download.
+        revisions = {str(item.get("revision") or "") for item in pair}
+        if len(revisions) != 1:
+            raise ValidationError("Installed GeoFile pair revisions differ; refresh explicitly before cascade apply")
+        for item in pair:
+            path = XRAY_ASSETS / item["filename"]
+            if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= GEOFILE_MAX_BYTES:
+                raise ValidationError("Install both GeoIP and GeoSite before applying cascade")
+            digest = item.get("sha256")
+            if digest and (not isinstance(digest,str) or not re.fullmatch(r"[0-9a-f]{64}",digest) or geo_file_hash(path) != digest):
+                raise ValidationError("Installed GeoFile hash differs; refresh explicitly before cascade apply")
         if xray_settings.get("mode") != "managed":
             raise ValidationError("Каскад RU→EU требует Managed-режим Xray")
         if not xray_settings.get("enabled"):
@@ -4301,12 +4355,14 @@ def cascade_save(payload: dict[str, Any]) -> dict[str, Any]:
     save_private_json(XRAY_CASCADE_SETTINGS, routing)
     if not SKIP_SYSTEMD:
         if routing["enabled"]:
-            enabled = run(["systemctl", "enable", "--now", XRAY_CASCADE_SERVICE], timeout=45)
+            enabled = run(["systemctl", "enable", XRAY_CASCADE_SERVICE], timeout=45)
             if enabled.returncode != 0:
                 raise AdminError(enabled.stderr.strip() or "Не удалось включить правила каскада")
             cascade_apply_rules({})
         else:
-            run(["systemctl", "disable", "--now", XRAY_CASCADE_SERVICE], timeout=45)
+            disabled = run(["systemctl", "disable", XRAY_CASCADE_SERVICE], timeout=45)
+            if disabled.returncode != 0:
+                raise AdminError("Unable to disable dedicated cascade startup")
             cascade_remove_rules({})
     return cascade_status({})
 

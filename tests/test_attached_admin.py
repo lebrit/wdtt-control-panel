@@ -111,8 +111,16 @@ class NativeHandler(BaseHTTPRequestHandler):
         elif self.path.endswith("/activate"):
             row["is_deactivated"] = False
         elif self.path.endswith("/unbind-device"):
-            row["device_ids"].remove(form["device_id"])
-            row["active_devices"] = 0
+            mode = state.get("unbind_receipt")
+            if mode != "not_removed":
+                row["device_ids"].remove(form["device_id"])
+                row["active_devices"] = 0
+            if mode in {"missing", "not_removed", "missing_readback", "ack_only"}:
+                receipt = {"success": True} if mode == "ack_only" else {key: value for key, value in row.items() if key != "device_ids"}
+                if mode == "missing_readback": row.pop("device_ids", None)
+                return self._respond(200, receipt)
+            if mode == "duplicate":
+                return self._respond(200, {**row, "device_ids": ["duplicate", "duplicate"]})
         elif self.path.endswith("/delete"):
             del records[password]
             return self._respond(200, {"success": True})
@@ -314,6 +322,42 @@ class AttachedTests(unittest.TestCase):
         with closing(sqlite3.connect(self.state)) as db:
             self.assert_no_secrets(db.execute("SELECT action,detail FROM audit").fetchall())
 
+
+    def test_unbind_missing_receipt_verified_by_exact_readback_no_repeat(self):
+        for mode in ("missing", "ack_only"):
+            with self.subTest(mode=mode):
+                self.native.state["records"] = {PASS: entry()}
+                self.native.state["requests"].clear()
+                first = self.list_row()
+                self.native.state["unbind_receipt"] = mode
+                result = self.result("attached/users/unbind-device", "POST", {"id": first["id"], "device_id": first["device_ids"][0]})
+                self.assertEqual(result["device_ids"], [])
+                self.assertEqual([x[0] for x in self.native.state["requests"]][-3:], ["GET", "POST", "GET"])
+                self.assertEqual(sum(row[0] == "POST" for row in self.native.state["requests"]), 1)
+
+    def test_unbind_unknown_readback_and_duplicates_never_replay(self):
+        for mode in ("not_removed", "missing_readback", "duplicate"):
+            with self.subTest(mode=mode):
+                self.native.state["records"] = {PASS: entry()}
+                self.native.state["requests"].clear()
+                first = self.list_row()
+                self.native.state["unbind_receipt"] = mode
+                response, body = self.request("attached/users/unbind-device", "POST", {"id": first["id"], "device_id": first["device_ids"][0]})
+                self.assertEqual(response["status"], 502)
+                self.assertEqual(body["code"], "native_outcome_unknown")
+                self.assertEqual(sum(row[0] == "POST" for row in self.native.state["requests"]), 1)
+                self.assert_no_secrets(body)
+
+    def test_unknown_or_duplicate_raw_device_list_rejected_before_mutation(self):
+        first = self.list_row()
+        for values in (None, [DEVICE, DEVICE]):
+            row = self.native.state["records"][PASS]
+            row["device_ids"] = values
+            self.native.state["requests"].clear()
+            response, body = self.request("attached/users/unbind-device", "POST", {"id": first["id"], "device_id": first["device_ids"][0]})
+            self.assertEqual(response["status"], 502)
+            self.assertEqual(body["code"], "invalid_native_response")
+            self.assertFalse(any(row[0] == "POST" for row in self.native.state["requests"]))
 
     def test_validate_entire_update_before_any_native_call(self):
         uid = self.list_row()["id"]
