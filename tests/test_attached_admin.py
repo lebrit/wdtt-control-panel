@@ -450,6 +450,21 @@ class AttachedTests(unittest.TestCase):
         self.assertEqual(len(self.native.state["requests"]), 1)
         self.assert_no_secrets(str(err.exception))
 
+    def test_sidecar_plan_is_preview_only_and_no_native_calls(self):
+        cap = self.result("attached/capabilities")
+        self.assertTrue(cap["capabilities"]["routing"]["preview"])
+        self.assertFalse(cap["capabilities"]["routing"]["apply"])
+        plan = {"mode":"standalone","version":1,"listen_port":17890,"default":"direct","egress":[],
+                "rules":[{"egress":"block","domains":["example.org"],"geoip":["private"],"geosite":["ru-blocked"]}]}
+        status, body = self.request("attached/sidecar/preview", "POST", plan)
+        self.assertEqual(status["status"], 200)
+        self.assertFalse(body["result"]["mutates_host"])
+        self.assertFalse(body["result"]["apply_available"])
+        self.assertIn("geosite:ru-blocked", json.dumps(body))
+        status, _ = self.request("attached/sidecar/apply", "POST", plan)
+        self.assertEqual(status["status"], 404)
+        self.assertEqual(self.native.state["requests"], [])
+
     def test_attached_routes_are_opt_in(self):
         config = json.loads(self.config.read_text(encoding="utf-8"))
         config.pop("mode")

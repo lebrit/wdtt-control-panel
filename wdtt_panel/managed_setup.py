@@ -103,21 +103,25 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
     rules = []
     seen = set()
     for item in sequence(raw["rules"], 64, "rules"):
-        item = strict_object(item, {"egress", "domains", "cidrs"}, {"egress"})
+        item = strict_object(item, {"egress", "domains", "cidrs", "geosite", "geoip"}, {"egress"})
         target = label(item["egress"])
         if target not in names:
             raise PlanError("Unknown rule egress")
         domains = [domain(x) for x in sequence(item.get("domains", []), 128, "domains")]
         cidrs = [network(x) for x in sequence(item.get("cidrs", []), 128, "cidrs")]
-        if not domains and not cidrs:
-            raise PlanError("A rule needs a domain or CIDR")
+        geo = {}
+        for field in ("geosite", "geoip"):
+            if field in item:
+                geo[field] = [label(x) for x in sequence(item[field], 128, field)]
+        if not domains and not cidrs and not any(geo.values()):
+            raise PlanError("A rule needs a domain, CIDR or Geo category")
         # Exact duplicate selectors likely mean a mistaken priority. Overlapping suffixes
         # and CIDRs are intentionally first-match, and are shown in the plan.
-        for value in [*(("domain", x) for x in domains), *(("cidr", x) for x in cidrs)]:
+        for value in [*(("domain", x) for x in domains), *(("cidr", x) for x in cidrs), *((key, x) for key, values in geo.items() for x in values)]:
             if value in seen:
                 raise PlanError("Duplicate selector; check rule priority")
             seen.add(value)
-        rules.append({"egress": target, "domains": domains, "cidrs": cidrs})
+        rules.append({"egress": target, "domains": domains, "cidrs": cidrs, **geo})
     return {"version": 1, "mode": "standalone", "listen_port": listen, "default": default,
             "egress": outputs, "rules": rules}
 
@@ -131,11 +135,12 @@ def compile_config(plan):
                           "settings": {"servers": [{"address": LOCAL, "port": e["port"]}]}})
     rules = []
     for r in plan["rules"]:
-        if r["domains"]:
-            rules.append({"type": "field", "domain": ["domain:" + d for d in r["domains"]],
-                          "outboundTag": r["egress"]})
-        if r["cidrs"]:
-            rules.append({"type": "field", "ip": r["cidrs"], "outboundTag": r["egress"]})
+        domains = ["domain:" + d for d in r["domains"]] + ["geosite:" + x for x in r.get("geosite", [])]
+        ips = r["cidrs"] + ["geoip:" + x for x in r.get("geoip", [])]
+        if domains:
+            rules.append({"type": "field", "domain": domains, "outboundTag": r["egress"]})
+        if ips:
+            rules.append({"type": "field", "ip": ips, "outboundTag": r["egress"]})
     rules.append({"type": "field", "network": "tcp", "outboundTag": plan["default"]})
     # Xray's implicit default is its first outbound; order defensively even though
     # every accepted inbound TCP connection hits the explicit catch-all.

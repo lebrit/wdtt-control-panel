@@ -5,6 +5,7 @@ import binascii
 import configparser
 import errno
 import ipaddress
+import hashlib
 import json
 import os
 import re
@@ -2717,6 +2718,7 @@ def normalize_xray_geofiles(value: Any) -> list[dict[str, Any]]:
                 "auto_update": bool(raw.get("auto_update", True)),
                 "update_interval": str(raw.get("update_interval") or "1d"),
                 "updated_at": int(raw.get("updated_at") or 0),
+                "sha256": str(raw.get("sha256") or "") if re.fullmatch(r"[0-9a-f]{64}", str(raw.get("sha256") or "")) else "",
             }
         )
     return result
@@ -3167,7 +3169,7 @@ def persist_xray_configuration(settings: dict[str, Any], config: dict[str, Any])
             raise AdminError(changed.stderr.strip() or "Не удалось применить конфигурацию Xray")
 
 
-def xray_validate_config(config: dict[str, Any]) -> None:
+def xray_validate_config(config: dict[str, Any], assets: Path | None = None) -> None:
     if SKIP_SYSTEMD or not shutil.which("xray"):
         return
     XRAY_CONFIG.parent.mkdir(parents=True, exist_ok=True)
@@ -3175,7 +3177,7 @@ def xray_validate_config(config: dict[str, Any]) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(config, handle, ensure_ascii=False)
-        checked = run(["xray", "run", "-test", "-c", name], timeout=45, env={"XRAY_LOCATION_ASSET": str(XRAY_ASSETS)})
+        checked = run(["xray", "run", "-test", "-c", name], timeout=45, env={"XRAY_LOCATION_ASSET": str(assets or XRAY_ASSETS)})
         if checked.returncode != 0:
             raise ValidationError(checked.stderr.strip() or checked.stdout.strip() or "Xray отклонил конфигурацию")
     finally:
@@ -3341,7 +3343,81 @@ def delete_vless_profile(payload: dict[str, Any]) -> dict[str, Any]:
     return vless_profiles(payload)
 
 
+def routing_digest(data: Any) -> str:
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+
+def route_preview_data(payload: dict[str, Any]) -> tuple[dict, dict, dict, dict]:
+    if set(payload) - {"friendly_rules", "route_edit", "expected_state", "confirm", "rollback"}:
+        raise ValidationError("Route editor accepts only ordered friendly rules")
+    if XRAY_SERVICE != "wdtt-xray.service":
+        raise ValidationError("Route editing requires the dedicated WDTT Xray service")
+    previous = load_xray_settings()
+    if previous["mode"] != "managed" or not XRAY_SETTINGS.is_file() or not XRAY_CONFIG.is_file():
+        raise ValidationError("Save the standalone Managed Xray configuration before editing routes")
+    cascade = load_xray_cascade_settings()
+    if payload.get("rollback") is True:
+        backup = read_private_json(XRAY_SETTINGS.with_name("xray-route-previous.json"))
+        if not backup or "friendly_rules" not in backup:
+            raise ValidationError("No previous routing snapshot")
+        rules = backup["friendly_rules"]
+    else:
+        rules = payload.get("friendly_rules")
+    target = {**previous, "friendly_rules": normalize_xray_friendly_rules(rules)}
+    current_config = build_effective_xray_config(previous, cascade)
+    actual = read_private_json(XRAY_CONFIG)
+    if actual != current_config:
+        raise ValidationError("Runtime configuration differs from managed settings; use the expert editor")
+    next_config = build_effective_xray_config(target, cascade)
+    # Expose only normalized rule data, hashes and tag labels, never full Xray config/secrets.
+    summary = {
+        "scope": "dedicated WDTT Xray inbounds; cascade special rules retain their priority",
+        "expected_state": routing_digest([previous, cascade, current_config]),
+        "confirm": routing_digest(target["friendly_rules"]),
+        "before": normalize_xray_friendly_rules(previous["friendly_rules"]), "after": target["friendly_rules"],
+        "outbound_tags": [x["tag"] for x in next_config.get("outbounds", [])],
+        "rollback_available": XRAY_SETTINGS.with_name("xray-route-previous.json").is_file(),
+        "runtime_test_available": bool(shutil.which("xray")) and not SKIP_SYSTEMD,
+        "requires_restart": bool(previous["enabled"]),
+    }
+    return previous, target, next_config, summary
+
+
+def xray_route_preview(payload: dict[str, Any]) -> dict[str, Any]:
+    return route_preview_data(payload)[3]
+
+
+def xray_route_apply(payload: dict[str, Any]) -> dict[str, Any]:
+    previous, target, config, preview = route_preview_data(payload)
+    if payload.get("expected_state") != preview["expected_state"] or payload.get("confirm") != preview["confirm"]:
+        raise ValidationError("Routing state or draft changed; preview again")
+    if not SKIP_SYSTEMD and not shutil.which("xray"):
+        raise ValidationError("Install dedicated Xray before applying routes")
+    if previous["friendly_rules"] == target["friendly_rules"]:
+        return {"changed": False, "preview": preview}
+    # Validate before saving anything; then backup only this rule set. Existing
+    # xray.save path remains for full configuration. No gateway/firewall calls here.
+    try:
+        xray_validate_config(config)
+    except (ValidationError, AdminError) as exc:
+        raise ValidationError("Xray rejected the routing candidate; previous configuration kept") from exc
+    old_config = build_effective_xray_config(previous, load_xray_cascade_settings())
+    backup_path = XRAY_SETTINGS.with_name("xray-route-previous.json")
+    save_private_json(backup_path, {"friendly_rules": previous["friendly_rules"]})
+    try:
+        persist_xray_configuration(target, config)
+    except (ValidationError, AdminError, OSError, subprocess.TimeoutExpired) as exc:
+        try:
+            persist_xray_configuration(previous, old_config)
+        except (ValidationError, AdminError, OSError, subprocess.TimeoutExpired) as rollback_exc:
+            raise AdminError("Apply and rollback failed; restore the dedicated service manually") from rollback_exc
+        raise AdminError("Routing apply failed; previous configuration restored") from exc
+    return {"changed": True, "preview": preview}
+
+
 def xray_save(payload: dict[str, Any]) -> dict[str, Any]:
+    if payload.get("route_edit") is True:
+        return xray_route_apply(payload)
     settings = normalize_xray_settings(payload)
     cascade = load_xray_cascade_settings()
     persist_xray_configuration(settings, build_effective_xray_config(settings, cascade))
@@ -3630,72 +3706,200 @@ def ping_warp(payload: dict[str, Any]) -> dict[str, Any]:
         Path(name).unlink(missing_ok=True)
 
 
-def xray_download_geofile(item: dict[str, Any]) -> dict[str, Any]:
-    url = str(item.get("url") or "")
-    if not url:
-        raise ValidationError(f"Для GeoFile {item.get('tag', '')} не задан URL")
-    request = urllib.request.Request(url, headers={"User-Agent": "wdtt-control-panel"})
-    XRAY_ASSETS.mkdir(parents=True, exist_ok=True)
-    destination = XRAY_ASSETS / str(item["filename"])
-    fd, name = tempfile.mkstemp(prefix=f"{destination.name}.", suffix=".tmp", dir=XRAY_ASSETS)
+GEO_CATALOG = {
+    "ru": "https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/",
+    "community": "https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/",
+}
+
+
+def geofile_catalog_url(item):
+    # The complete URL, filename and tag must match our static catalog. Existing
+    # expert custom URLs can remain stored, but are never fetched by this updater.
+    tag, filename, url = item.get("tag"), item.get("filename"), item.get("url")
+    if tag not in {"geoip", "geosite"} or filename != f"{tag}.dat" or url not in {
+        base + filename for base in GEO_CATALOG.values()
+    }:
+        raise ValidationError("Select a catalog GeoIP/GeoSite source; custom URLs are not downloaded")
+    return url
+
+
+def xray_geofiles_settings(payload: dict[str, Any]) -> dict[str, Any]:
+    if set(payload) != {"source", "auto_update", "interval"} or payload.get("source") not in GEO_CATALOG or type(payload.get("auto_update")) is not bool or payload.get("interval") not in {"6h", "12h", "1d", "7d"}:
+        raise ValidationError("Select a catalog source and update schedule")
+    if XRAY_SERVICE != "wdtt-xray.service":
+        raise ValidationError("GeoFile settings require dedicated WDTT Xray")
+    settings = load_xray_settings()
+    items = []
+    for tag in ("geoip", "geosite"):
+        old = next((item for item in settings["geofiles"] if item.get("tag") == tag), {})
+        url = GEO_CATALOG[payload["source"]] + f"{tag}.dat"
+        same = old.get("url") == url
+        items.append({"tag": tag, "filename": f"{tag}.dat", "url": url, "enabled": True,
+                      "auto_update": payload["auto_update"], "update_interval": payload["interval"],
+                      "updated_at": old.get("updated_at", 0) if same else 0,
+                      "sha256": old.get("sha256", "") if same else ""})
+    # Keep expert entries, but our downloader never fetches their arbitrary URLs.
+    settings["geofiles"] = items + [item for item in settings["geofiles"] if item.get("tag") not in {"geoip", "geosite"}]
+    save_private_json(XRAY_SETTINGS, settings)
+    return {"saved": True, "geofiles": items, "downloaded": False}
+
+
+class GeoNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        raise ValidationError("GeoFile redirects are not accepted")
+
+
+def geo_fetch(url, limit, destination=None):
+    # Request is made only for a complete fixed catalog URL or its checksum.
+    allowed = {base + name + suffix for base in GEO_CATALOG.values()
+               for name in ("geoip.dat", "geosite.dat") for suffix in ("", ".sha256sum")}
+    if url not in allowed:
+        raise ValidationError("GeoFile URL is not in the catalog")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), GeoNoRedirect())
+    request = urllib.request.Request(url, headers={"User-Agent": "wdtt-control-panel", "Accept-Encoding": "identity"})
+    deadline = time.monotonic() + 60
+    digest = hashlib.sha256()
+    body = bytearray()
+    total = 0
     try:
-        with os.fdopen(fd, "wb") as handle:
-            with urllib.request.urlopen(request, timeout=45) as response:
-                size = 0
-                while chunk := response.read(1024 * 1024):
-                    size += len(chunk)
-                    if size > GEOFILE_MAX_BYTES:
-                        raise ValidationError(f"GeoFile {item.get('tag', '')} превышает 128 МБ")
-                    handle.write(chunk)
-                if not size:
-                    raise ValidationError(f"GeoFile {item.get('tag', '')} пустой")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(name, 0o600)
-        os.replace(name, destination)
+        with opener.open(request, timeout=10) as response:
+            if response.geturl() != url:
+                raise ValidationError("Unexpected GeoFile response URL")
+            while chunk := response.read1(min(65536, limit + 1)):
+                total += len(chunk)
+                if total > limit or time.monotonic() > deadline:
+                    raise ValidationError("GeoFile exceeded download size or deadline")
+                digest.update(chunk)
+                if destination is None:
+                    body.extend(chunk)
+                else:
+                    destination.write(chunk)
     except (OSError, urllib.error.URLError) as exc:
-        raise AdminError(f"Не удалось загрузить GeoFile {item.get('tag', '')}: {exc}") from exc
-    finally:
-        if os.path.exists(name):
-            os.unlink(name)
-    return {**item, "updated_at": int(time.time())}
+        raise AdminError("GeoFile download failed") from exc
+    if not total:
+        raise ValidationError("Empty GeoFile response")
+    return bytes(body) if destination is None else digest.hexdigest()
+
+
+def geo_stage_item(item, stage):
+    url = geofile_catalog_url(item)
+    filename = item["filename"]
+    checksum = geo_fetch(url + ".sha256sum", 1024).decode("ascii", errors="replace").strip()
+    match = re.fullmatch(r"([0-9a-fA-F]{64})(?:\s+\*?" + re.escape(filename) + r")?", checksum)
+    if not match:
+        raise ValidationError("Invalid upstream GeoFile checksum")
+    expected = match.group(1).lower()
+    candidate = stage / filename
+    with candidate.open("wb") as handle:
+        actual = geo_fetch(url, GEOFILE_MAX_BYTES, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    if actual != expected:
+        raise ValidationError("GeoFile checksum mismatch; previous file kept")
+    os.chmod(candidate, 0o600)
+    return {**item, "updated_at": int(time.time()), "sha256": actual}
+
+
+def geo_file_hash(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def refresh_geo_batch(settings, items):
+    if not items:
+        return []
+    if XRAY_SERVICE != "wdtt-xray.service" or (not SKIP_SYSTEMD and not shutil.which("xray")):
+        raise ValidationError("GeoFile update requires dedicated WDTT Xray")
+    # All requested files must be trusted before any host files are touched.
+    for item in items:
+        geofile_catalog_url(item)
+    if XRAY_ASSETS.absolute().resolve() != XRAY_ASSETS.absolute() or XRAY_ASSETS.is_symlink():
+        raise ValidationError("GeoFile assets must use the dedicated local directory")
+    XRAY_ASSETS.mkdir(parents=True, exist_ok=True)
+    actual_config = read_private_json(XRAY_CONFIG)
+    if actual_config is None and settings.get("enabled"):
+        raise ValidationError("No valid dedicated Xray configuration")
+    # The helper already serializes dispatched actions with an exclusive lock.
+    # Download the entire candidate batch, verify hashes and test against Xray
+    # in an isolated asset directory before touching the active files.
+    with tempfile.TemporaryDirectory(prefix="geo-stage-", dir=XRAY_ASSETS) as workspace:
+        root = Path(workspace)
+        stage = root / "candidate"; stage.mkdir(mode=0o700)
+        old = root / "previous"; old.mkdir(mode=0o700)
+        for existing in XRAY_ASSETS.glob("*.dat"):
+            if existing.is_symlink() or not existing.is_file() or existing.stat().st_size > GEOFILE_MAX_BYTES:
+                raise ValidationError("Unsafe existing GeoFile")
+            shutil.copyfile(existing, stage / existing.name)
+        refreshed = [geo_stage_item(item, stage) for item in items]
+        changed = [item for item in refreshed if not (XRAY_ASSETS / item["filename"]).is_file() or
+                   geo_file_hash(XRAY_ASSETS / item["filename"]) != item["sha256"]]
+        if actual_config is not None and changed:
+            try:
+                xray_validate_config(actual_config, assets=stage)
+            except ValidationError as exc:
+                raise ValidationError("Xray rejected candidate GeoFiles; active files kept") from exc
+        by_tag = {item["tag"]: item for item in refreshed}
+        next_settings = {**settings, "geofiles": [by_tag.get(item["tag"], item) for item in settings["geofiles"]]}
+        active = bool(changed) and not SKIP_SYSTEMD and run(["systemctl", "is-active", "--quiet", XRAY_SERVICE]).returncode == 0
+        replaced = []
+        try:
+            for item in changed:
+                filename = item["filename"]
+                dest = XRAY_ASSETS / filename
+                if dest.exists():
+                    shutil.copyfile(dest, old / filename)
+                    os.chmod(old / filename, 0o600)
+                os.replace(stage / filename, dest)
+                replaced.append(filename)
+            if active and run(["systemctl", "restart", XRAY_SERVICE], timeout=60).returncode != 0:
+                raise AdminError("GeoFiles restart failed")
+            save_private_json(XRAY_SETTINGS, next_settings)
+        except (OSError, AdminError, subprocess.TimeoutExpired) as exc:
+            for filename in replaced:
+                dest = XRAY_ASSETS / filename
+                if (old / filename).exists():
+                    os.replace(old / filename, dest)
+                else:
+                    dest.unlink(missing_ok=True)
+            if active and run(["systemctl", "restart", XRAY_SERVICE], timeout=60).returncode != 0:
+                raise AdminError("GeoFiles restored but Xray restart failed; operator action required") from exc
+            raise AdminError("GeoFile update failed; previous active files restored") from exc
+        return [{**item, "changed": item in changed} for item in refreshed]
 
 
 def xray_refresh_geofile(payload: dict[str, Any]) -> dict[str, Any]:
     tag = xray_tag(payload.get("tag"), "tag GeoFile")
     settings = load_xray_settings()
-    found = next((item for item in settings["geofiles"] if item.get("tag") == tag), None)
+    found = next((item for item in settings["geofiles"] if item.get("tag") == tag and item.get("enabled", True)), None)
     if not found:
-        raise ValidationError("GeoFile не найден")
-    updated = xray_download_geofile(found)
-    settings["geofiles"] = [updated if item.get("tag") == tag else item for item in settings["geofiles"]]
-    save_private_json(XRAY_SETTINGS, settings)
-    if not SKIP_SYSTEMD and run(["systemctl", "is-active", "--quiet", XRAY_SERVICE]).returncode == 0:
-        run(["systemctl", "restart", XRAY_SERVICE], timeout=60)
-    return updated
+        raise ValidationError("Enabled GeoFile not found")
+    return refresh_geo_batch(settings, [found])[0]
 
 
 def xray_refresh_auto_geofiles(payload: dict[str, Any]) -> dict[str, Any]:
     settings = load_xray_settings()
     now = int(time.time())
-    refreshed: list[dict[str, Any]] = []
-    errors: list[dict[str, str]] = []
+    due = []
+    errors = []
     for item in settings["geofiles"]:
-        if not item.get("enabled", True) or not item.get("auto_update"):
+        if not item.get("enabled", True) or (not payload.get("force") and not item.get("auto_update")):
             continue
-        due = int(item.get("updated_at") or 0) + interval_seconds(str(item.get("update_interval") or "1d"))
-        if not payload.get("force") and due > now:
+        if not payload.get("force") and int(item.get("updated_at") or 0) + interval_seconds(str(item.get("update_interval") or "1d")) > now:
             continue
         try:
-            refreshed.append(xray_download_geofile(item))
-        except (ValidationError, AdminError) as exc:
-            errors.append({"tag": str(item.get("tag") or "unknown"), "error": str(exc)})
-    if refreshed:
-        changed = {item["tag"]: item for item in refreshed}
-        settings["geofiles"] = [changed.get(item.get("tag"), item) for item in settings["geofiles"]]
-        save_private_json(XRAY_SETTINGS, settings)
-        if not SKIP_SYSTEMD and run(["systemctl", "is-active", "--quiet", XRAY_SERVICE]).returncode == 0:
-            run(["systemctl", "restart", XRAY_SERVICE], timeout=60)
+            geofile_catalog_url(item)
+        except ValidationError as exc:
+            errors.append({"tag": str(item.get("tag")), "error": str(exc)})
+            continue
+        due.append(item)
+    try:
+        refreshed = refresh_geo_batch(settings, due)
+    except (ValidationError, AdminError, OSError, subprocess.TimeoutExpired) as exc:
+        refreshed = []
+        errors.append({"tag": "catalog", "error": str(exc)})
     return {"refreshed": refreshed, "errors": errors}
 
 
@@ -4036,11 +4240,13 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "telegram.test": telegram_test,
     "xray.status": xray_status,
     "xray.save": xray_save,
+    "xray.route_preview": xray_route_preview,
     "xray.vless.list": vless_profiles,
     "xray.vless.create": create_vless_profile,
     "xray.vless.delete": delete_vless_profile,
     "xray.install": schedule_xray_runtime,
     "xray.geofiles.refresh": xray_refresh_geofile,
+    "xray.geofiles.settings": xray_geofiles_settings,
     "xray.geofiles.refresh_auto": xray_refresh_auto_geofiles,
     "xray.gateway.apply": xray_gateway_apply_rules,
     "xray.gateway.remove": xray_gateway_remove_rules,

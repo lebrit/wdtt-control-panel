@@ -149,21 +149,142 @@ class AdminDatabaseTests(unittest.TestCase):
         self.assertEqual(admin.routing_source_network("192.168.22.0/24"), "192.168.22.0/24")
 
     def test_geofile_above_64_mib_downloads_atomically_and_checks_limit(self):
-        item = {"tag": "geosite", "filename": "geosite.dat", "url": "https://example.com/geosite.dat"}
+        import hashlib
+        item = admin.default_xray_settings()["geofiles"][1]
         chunk = b"x" * (1024 * 1024)
+        digest = hashlib.sha256()
+        for _ in range(74):
+            digest.update(chunk)
         response = mock.MagicMock()
         response.__enter__.return_value = response
-        response.read.side_effect = [chunk] * 74 + [b""]
-        with mock.patch.object(admin.urllib.request, "urlopen", return_value=response):
-            admin.xray_download_geofile(item)
+        response.geturl.side_effect = [item["url"] + ".sha256sum", item["url"]]
+        response.read1.side_effect = [digest.hexdigest().encode(), b""] + [chunk] * 74 + [b""]
+        opener = mock.MagicMock()
+        opener.open.return_value = response
+        settings = admin.default_xray_settings()
+        with mock.patch.object(admin.urllib.request, "build_opener", return_value=opener):
+            admin.refresh_geo_batch(settings, [item])
         path = self.xray_assets / "geosite.dat"
         self.assertEqual(path.stat().st_size, 74 * 1024 * 1024)
-        response.read.side_effect = [chunk] * 129 + [b""]
-        with mock.patch.object(admin.urllib.request, "urlopen", return_value=response):
-            with self.assertRaisesRegex(admin.ValidationError, "128"):
-                admin.xray_download_geofile(item)
+        response.geturl.side_effect = [item["url"] + ".sha256sum", item["url"]]
+        response.read1.side_effect = [digest.hexdigest().encode(), b""] + [chunk] * 129 + [b""]
+        with mock.patch.object(admin.urllib.request, "build_opener", return_value=opener):
+            with self.assertRaisesRegex(admin.ValidationError, "size or deadline"):
+                admin.refresh_geo_batch(settings, [item])
         self.assertEqual(path.stat().st_size, 74 * 1024 * 1024)
-        self.assertEqual(list(self.xray_assets.glob("*.tmp")), [])
+        self.assertEqual(list(self.xray_assets.glob("geo-stage-*")), [])
+
+    def test_catalog_checksum_fixed_urls_and_unchanged_files(self):
+        import hashlib
+        settings = admin.default_xray_settings()
+        item = settings["geofiles"][0]
+        binary = b"synthetic database"
+        digest = hashlib.sha256(binary).hexdigest()
+        def fetch(url, limit, destination=None):
+            if destination is None:
+                return (digest + "  geoip.dat\n").encode()
+            destination.write(binary)
+            return digest
+        with mock.patch.object(admin, "geo_fetch", side_effect=fetch) as loader:
+            first = admin.refresh_geo_batch(settings, [item])[0]
+            self.assertTrue(first["changed"])
+            self.assertFalse(admin.refresh_geo_batch(settings, [item])[0]["changed"])
+            self.assertEqual(first["sha256"], digest)
+            count = loader.call_count
+            with self.assertRaises(admin.ValidationError):
+                admin.refresh_geo_batch(settings, [{**item, "url":"https://127.0.0.1/geoip.dat"}])
+            self.assertEqual(loader.call_count, count)
+        def bad(url, limit, destination=None):
+            if destination is None:
+                return ("0" * 64).encode()
+            destination.write(b"bad")
+            return hashlib.sha256(b"bad").hexdigest()
+        with mock.patch.object(admin, "geo_fetch", side_effect=bad):
+            with self.assertRaisesRegex(admin.ValidationError, "checksum mismatch"):
+                admin.refresh_geo_batch(settings, [item])
+        self.assertEqual((self.xray_assets / "geoip.dat").read_bytes(), binary)
+
+    def test_catalog_auto_and_config_validation_failure_no_change(self):
+        import hashlib
+        result = admin.xray_geofiles_settings({"source":"community", "auto_update":False, "interval":"1d"})
+        self.assertFalse(result["downloaded"])
+        with mock.patch.object(admin, "geo_fetch") as fetch:
+            self.assertEqual(admin.xray_refresh_auto_geofiles({})["refreshed"], [])
+            fetch.assert_not_called()
+        self.xray_assets.mkdir()
+        old = self.xray_assets / "geoip.dat"; old.write_bytes(b"old")
+        admin.save_private_json(self.xray_config, {"inbounds":[],"outbounds":[]})
+        digest = hashlib.sha256(b"new").hexdigest()
+        def fetch(url, limit, destination=None):
+            if destination is None: return digest.encode()
+            destination.write(b"new"); return digest
+        with mock.patch.object(admin, "geo_fetch", side_effect=fetch), mock.patch.object(admin, "xray_validate_config", side_effect=admin.ValidationError("bad candidate")):
+            result = admin.xray_refresh_auto_geofiles({"force":True})
+        self.assertEqual(result["refreshed"], [])
+        self.assertTrue(result["errors"])
+        self.assertEqual(old.read_bytes(), b"old")
+        self.assertFalse((self.xray_assets / "geosite.dat").exists())
+
+    def test_route_preview_apply_stale_and_rollback(self):
+        settings = admin.default_xray_settings()
+        admin.save_private_json(self.xray_settings, settings)
+        admin.save_private_json(self.xray_config, admin.build_effective_xray_config(settings))
+        draft = {"friendly_rules":[{"name":"Test exception","outbound":"block","domains":"example.org"}]}
+        with mock.patch.object(admin, "xray_gateway_apply_rules") as gw, mock.patch.object(admin, "xray_gateway_remove_rules") as remove:
+            preview = admin.xray_route_preview(draft)
+            self.assertEqual(admin.load_xray_settings()["friendly_rules"], [])
+            applied = {**draft, "route_edit":True, "expected_state":preview["expected_state"], "confirm":preview["confirm"]}
+            self.assertTrue(admin.xray_save(applied)["changed"])
+            with self.assertRaisesRegex(admin.ValidationError, "preview again"):
+                admin.xray_save(applied)
+            restore = admin.xray_route_preview({"rollback":True})
+            self.assertTrue(admin.xray_save({"rollback":True,"route_edit":True,"expected_state":restore["expected_state"],"confirm":restore["confirm"]})["changed"])
+            self.assertEqual(admin.load_xray_settings()["friendly_rules"], [])
+            gw.assert_not_called(); remove.assert_not_called()
+
+    def test_route_apply_failure_restores_and_drift_refused(self):
+        settings = admin.default_xray_settings()
+        original = admin.build_effective_xray_config(settings)
+        admin.save_private_json(self.xray_settings, settings)
+        admin.save_private_json(self.xray_config, original)
+        draft = {"friendly_rules":[{"name":"Test","outbound":"block","domains":"example.org"}]}
+        p = admin.xray_route_preview(draft)
+        payload = {**draft, "route_edit":True, "expected_state":p["expected_state"], "confirm":p["confirm"]}
+        admin.save_private_json(self.xray_config, {**original, "test_drift":True})
+        with self.assertRaisesRegex(admin.ValidationError, "differs"):
+            admin.xray_save(payload)
+        admin.save_private_json(self.xray_config, original)
+        real = admin.persist_xray_configuration
+        calls = []
+        def fail_first(settings, config):
+            calls.append(1)
+            real(settings, config)
+            if len(calls) == 1: raise admin.AdminError("synthetic restart failure")
+        with mock.patch.object(admin,"persist_xray_configuration",side_effect=fail_first):
+            with self.assertRaisesRegex(admin.AdminError,"previous configuration restored"):
+                admin.xray_save(payload)
+        self.assertEqual(admin.read_private_json(self.xray_config), original)
+        self.assertEqual(admin.load_xray_settings()["friendly_rules"], [])
+
+    def test_geo_restart_failure_rolls_back_active_bytes(self):
+        import hashlib
+        settings = admin.default_xray_settings()
+        item = settings["geofiles"][0]
+        admin.save_private_json(self.xray_settings, settings)
+        admin.save_private_json(self.xray_config, {"inbounds":[],"outbounds":[]})
+        self.xray_assets.mkdir()
+        old = self.xray_assets / "geoip.dat"; old.write_bytes(b"old")
+        digest = hashlib.sha256(b"new").hexdigest()
+        def fetch(url, limit, destination=None):
+            if destination is None: return digest.encode()
+            destination.write(b"new"); return digest
+        ok = subprocess.CompletedProcess([],0,"","")
+        failed = subprocess.CompletedProcess([],1,"","")
+        with mock.patch.object(admin,"SKIP_SYSTEMD",False), mock.patch.object(admin.shutil,"which",return_value="xray"), mock.patch.object(admin,"geo_fetch",side_effect=fetch), mock.patch.object(admin,"xray_validate_config"), mock.patch.object(admin,"run",side_effect=[ok,failed,ok]):
+            with self.assertRaisesRegex(admin.AdminError,"previous active files restored"):
+                admin.refresh_geo_batch(settings,[item])
+        self.assertEqual(old.read_bytes(),b"old")
+        self.assertEqual(admin.read_private_json(self.xray_settings),settings)
 
     def test_vless_create_export_and_delete_preserves_other_inbounds(self):
         certificate = Path(self.temp.name) / "fullchain.pem"

@@ -83,7 +83,7 @@
               </svg>
               <span><i class="q-map-path-a"></i>Путь A</span><span><i class="q-map-path-b"></i>Путь B</span>
             </div>
-            <p>Условная схема. Реальные маршруты и состояние туннелей недоступны.</p>
+            <p>Условная схема. Реальные маршруты и состояние туннелей недоступны.</p><button id="q-route-plan" type="button" hidden>Подготовить маршруты</button>
             <small>Нагрузка сервера, скорость и квоты недоступны.</small>
           </article>
         </div>
@@ -192,7 +192,7 @@
         </article>
         <article class="panel-card">
           <div class="section-head"><div><p class="eyebrow">CLOUDFLARE WARP</p><h2>Исходящий WARP</h2></div><span id="warp-status" class="badge warn">не настроен</span></div>
-          <p id="warp-info" class="muted">Создайте профиль — панель добавит защищённый WireGuard-исходящий в Xray.</p>
+          <p class="muted">Дополнительно: wgcf — неофициальный клиент регистрации. Выход через определённую страну не гарантируется. Если владелец уже настроил официальный локальный SOCKS-прокси WARP, можно добавить его как обычный SOCKS-исходящий в экспертном режиме без установки wgcf. <a href="https://developers.cloudflare.com/warp-client/" target="_blank" rel="noopener noreferrer">Документация Cloudflare</a>.</p><p id="warp-info" class="muted">Создайте профиль — панель добавит защищённый WireGuard-исходящий в Xray.</p>
           <div class="button-row"><button id="install-warp" class="secondary">Установить WARP</button><button id="create-warp" class="primary">Создать профиль</button><button id="ping-warp" class="secondary">Пинг WARP</button><button id="restart-warp" class="secondary">Перезапустить</button><button id="recreate-warp" class="danger">Пересоздать</button></div>
         </article>
         <article class="panel-card wide">
@@ -226,6 +226,9 @@
             <section class="xray-workflow">
               <div class="section-head"><div><p class="eyebrow">RULES</p><h3>Правила направления трафика</h3><p class="muted">Задайте домены, IP или Geo‑категории для любого маршрута. Заготовки ускоряют настройку сервисов и ресурсов с ограничениями.</p></div><button id="add-xray-friendly-rule" class="primary">Добавить правило</button></div>
               <div id="xray-friendly-rules" class="friendly-rule-list"></div>
+              <p class="muted">Правила читаются сверху вниз. Чтобы исключить домены из категории, добавьте отдельное правило «Напрямую» или «Блокировать» выше общего правила. Не применяется к чужому Xray. Новые исходящие сначала сохраните основными настройками.</p>
+              <div class="inline-actions"><button id="preview-xray-rules" class="secondary">Проверить изменения</button><button id="preview-xray-rollback" class="secondary">Проверить откат</button><button id="apply-xray-rules" class="primary" disabled>Применить проверенные правила</button></div>
+              <pre id="xray-route-review" class="inline-log" aria-live="polite">Изменения правил пока не проверены.</pre>
             </section>
           </div>
           <details class="xray-advanced">
@@ -242,7 +245,8 @@
         <article class="panel-card wide" id="xray-raw-editor" hidden><p class="eyebrow">RAW CONFIGURATION</p><h2>Полная конфигурация Xray</h2><p class="muted">Этот режим полностью заменяет управляемую конфигурацию. Маршруты и правила из обычного режима сохраняются в панели, но не применяются, пока снова не выбран Managed.</p><textarea id="xray-raw-config" class="compact-textarea mono" spellcheck="false" placeholder='{"inbounds": [], "outbounds": []}'></textarea></article>
         <article class="panel-card wide">
           <div class="section-head"><div><p class="eyebrow">GEOFILES</p><h2>GeoIP и GeoSite</h2><p class="muted">Стандартные GeoFiles загружаются по HTTPS и обновляются по таймеру. Добавляйте собственные .dat-источники для правил вида <code>geoip:tag</code> или <code>geosite:tag</code>.</p></div><button id="refresh-all-xray-geofiles" class="secondary">Обновить сейчас</button></div>
-          <div class="geofile-form"><input id="xray-geofile-tag" placeholder="Tag: custom"><input id="xray-geofile-file" placeholder="Файл: custom.dat"><input id="xray-geofile-url" placeholder="HTTPS URL GeoFile"><select id="xray-geofile-interval"><option value="6h">Каждые 6 часов</option><option value="12h">Каждые 12 часов</option><option value="1d" selected>Раз в сутки</option><option value="7d">Раз в неделю</option></select><button id="add-xray-geofile" class="primary">Добавить источник</button></div>
+          <p class="muted">Проверяем SHA-256 издателя и тест Xray до замены. Смена источника не меняет правила; если категории отсутствуют, обновление отклоняется. Автообновление действует только после сохранения.</p>
+          <div class="form-grid compact-grid"><label>Источник<select id="xray-geo-source"><option value="ru">RunetFreedom (RU)</option><option value="community">Loyalsoldier (Community)</option></select></label><label>Проверять<select id="xray-geofile-interval"><option value="6h">Каждые 6 часов</option><option value="12h">Каждые 12 часов</option><option value="1d">Раз в сутки</option><option value="7d">Раз в неделю</option></select></label><label class="checkbox"><input id="xray-geo-auto" type="checkbox"> Автоматически обновлять</label><button id="save-xray-geo" class="secondary">Сохранить источник и график</button></div>
           <div id="xray-geofiles" class="backup-list"></div>
         </article>
         <article class="panel-card wide"><p class="eyebrow">XRAY LOG</p><h2>Журнал Xray</h2><pre id="xray-log" class="inline-log">Нет данных.</pre></article>

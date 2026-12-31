@@ -1295,7 +1295,8 @@
   }
 
   function renderXrayGeofiles() {
-    $("#xray-geofiles").innerHTML = state.xray.geofiles.map((item) => `<div class="backup-row"><span><strong>${escapeHtml(item.tag)}</strong><br><small>${escapeHtml(item.filename)} · ${item.available ? formatBytes(item.size) : "ещё не загружен"} · ${item.updated_at ? formatDate(item.updated_at) : "ожидает обновления"}</small></span><div class="inline-actions"><label class="checkbox"><input data-xray-geo="enabled" data-xray-tag="${escapeHtml(item.tag)}" type="checkbox" ${item.enabled === false ? "" : "checked"}> Вкл.</label><label class="checkbox"><input data-xray-geo="auto_update" data-xray-tag="${escapeHtml(item.tag)}" type="checkbox" ${item.auto_update ? "checked" : ""}> Авто</label><button data-refresh-xray-geofile="${escapeHtml(item.tag)}" ${item.url ? "" : "disabled"}>Обновить</button></div></div>`).join("") || `<p class="muted">GeoFiles не настроены.</p>`;
+    const knownSource = item => ["https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/", "https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/"].some(base => item.url === base + item.filename && ["geoip.dat", "geosite.dat"].includes(item.filename));
+    $("#xray-geofiles").innerHTML = state.xray.geofiles.map((item) => `<div class="backup-row"><span><strong>${escapeHtml(item.tag)}</strong><br><small>${escapeHtml(item.filename)} · ${item.sha256 ? `SHA-256 ${escapeHtml(item.sha256.slice(0,12))}…` : "Контрольная сумма не проверена"} · ${item.available ? formatBytes(item.size) : "ещё не загружен"} · ${item.updated_at ? formatDate(item.updated_at) : "ожидает обновления"}</small></span><div class="inline-actions"><label class="checkbox"><input data-xray-geo="enabled" data-xray-tag="${escapeHtml(item.tag)}" type="checkbox" ${item.enabled === false ? "" : "checked"}> Вкл.</label><label class="checkbox"><input data-xray-geo="auto_update" data-xray-tag="${escapeHtml(item.tag)}" type="checkbox" ${item.auto_update ? "checked" : ""}> Авто</label><button data-refresh-xray-geofile="${escapeHtml(item.tag)}" ${knownSource(item) ? "" : "disabled"}>Обновить</button></div></div>`).join("") || `<p class="muted">GeoFiles не настроены.</p>`;
   }
 
   function renderXrayMode() {
@@ -1328,9 +1329,47 @@
     finally { setBusy(button, false); }
   }
 
+  let routeReview = null;
+  function invalidateRouteReview() {
+    routeReview = null;
+    $("#apply-xray-rules").disabled = true;
+    $("#xray-route-review").textContent = "Изменения правил пока не проверены.";
+  }
+  async function reviewXrayRules(rollback = false) {
+    invalidateRouteReview();
+    const draft = JSON.stringify(collectFriendlyRules());
+    const payload = rollback ? {rollback:true} : {friendly_rules:JSON.parse(draft)};
+    try {
+      const result = await api("xray/routes/preview", {method:"POST",body:payload});
+      if (draft !== JSON.stringify(collectFriendlyRules())) return;
+      if (typeof result.confirm !== "string" || typeof result.expected_state !== "string") throw new Error("Проверка недоступна");
+      routeReview = {payload, draft, result};
+      $("#xray-route-review").textContent = JSON.stringify({scope:result.scope, restart:result.requires_restart, before:result.before, after:result.after}, null, 2);
+      $("#apply-xray-rules").disabled = false;
+    } catch (error) { toast(error.message, true); }
+  }
+  async function applyXrayRules() {
+    const reviewed = routeReview;
+    if (!reviewed || reviewed.draft !== JSON.stringify(collectFriendlyRules())) { invalidateRouteReview(); return; }
+    if (!confirm("Применить проверенные правила к отдельному WDTT Xray? Возможен краткий перерыв. Предыдущий набор будет сохранён.")) return;
+    invalidateRouteReview();
+    try {
+      await api("xray/save", {method:"POST",body:{...reviewed.payload,route_edit:true,confirm:reviewed.result.confirm,expected_state:reviewed.result.expected_state}});
+      toast("Правила применены"); await loadXray();
+    } catch (error) { toast(error.message,true); }
+  }
+  async function saveGeoCatalog() {
+    if (!confirm("Сохранить источник и график GeoFiles? Правила не меняются, автоматическое обновление может перезапустить отдельный WDTT Xray.")) return;
+    try {
+      await api("xray/geofiles/settings", {method:"POST",body:{source:$("#xray-geo-source").value,auto_update:$("#xray-geo-auto").checked,interval:$("#xray-geofile-interval").value}});
+      toast("График GeoFiles сохранён"); await loadXray();
+    } catch(error) { toast(error.message,true); }
+  }
+
   async function loadXray() {
     try {
       const result = await api("xray");
+      invalidateRouteReview();
       state.xray = result.settings || { inbounds: [], outbounds: [], routing_rules: [], routes: [], friendly_rules: [], geofiles: [] };
       state.xray.inbounds ||= []; state.xray.outbounds ||= []; state.xray.routing_rules ||= []; state.xray.routes ||= []; state.xray.friendly_rules ||= []; state.xray.geofiles = result.geofiles || state.xray.geofiles || [];
       $("#xray-enabled").checked = Boolean(state.xray.enabled);
@@ -1349,6 +1388,10 @@
       $("#xray-log").textContent = (result.logs || []).join("\n") || "Нет записей.";
       const gateway = state.xrayGateway || {};
       $("#xray-gateway-info").textContent = !state.xray.gateway_enabled ? "Шлюз выключен: правила WARP не получают трафик WDTT." : (gateway.rules_active ? `Шлюз активен: трафик ${gateway.source_cidr || state.xray.gateway_source_cidr} попадает в Xray; правила и журнал работают.` : "Шлюз включён, но правила TPROXY ещё не активны. Нажмите «Сохранить и применить».");
+      const geo = state.xray.geofiles.find(item=>item.tag === "geoip");
+      $("#xray-geo-source").value = geo?.url?.includes("Loyalsoldier") ? "community" : "ru";
+      $("#xray-geofile-interval").value = geo?.update_interval || "6h";
+      $("#xray-geo-auto").checked = Boolean(geo?.auto_update);
       renderXrayMode(); renderCompactFriendlyRoutes(); renderCompactFriendlyRules(); renderXrayItems(); renderXrayGeofiles();
       await loadVlessProfiles();
     } catch (error) { toast(error.message, true); }
@@ -1362,6 +1405,7 @@
   }
 
   async function saveXray() {
+    if (!confirm("Сохранить полную конфигурацию выделенного WDTT Xray и применить? Это может изменить входящие, исходящие и шлюз.")) return;
     const button = $("#save-xray"); setBusy(button, true);
     try {
       const mode = $("#xray-mode").value;
@@ -1425,6 +1469,7 @@
   }
 
   async function installWarp() {
+    if (!confirm("Установить необязательный сторонний wgcf на выделенный сервер WDTT? Это не официальный клиент Cloudflare.")) return;
     const button = $("#install-warp"); setBusy(button, true);
     try { await api("warp/install", { method: "POST" }); toast("Установка Cloudflare WARP запущена"); setTimeout(loadWarp, 10000); }
     catch (error) { toast(error.message, true); }
@@ -1432,6 +1477,7 @@
   }
 
   async function createWarpProfile(recreate = false) {
+    if (!recreate && !confirm("Создать аккаунт/профиль через неофициальный wgcf с принятием условий Cloudflare? Регион выхода не гарантируется.")) return;
     if (recreate && !confirm("Пересоздать WARP-аккаунт и профиль? Старый профиль перестанет работать.")) return;
     const button = recreate ? $("#recreate-warp") : $("#create-warp"); setBusy(button, true);
     try { await api(recreate ? "warp/recreate" : "warp/create", { method: "POST", body: recreate ? { recreate: true } : {} }); toast(recreate ? "WARP-профиль пересоздан" : "WARP-профиль создан"); await Promise.all([loadWarp(), loadXray()]); }
@@ -1627,6 +1673,10 @@
       const deleted = event.target.closest("[data-delete-backup]"); if (deleted) deleteBackup(deleted.dataset.deleteBackup);
     });
     $("#save-xray").addEventListener("click", saveXray);
+    $("#preview-xray-rules").addEventListener("click", () => reviewXrayRules());
+    $("#preview-xray-rollback").addEventListener("click", () => reviewXrayRules(true));
+    $("#apply-xray-rules").addEventListener("click", applyXrayRules);
+    $("#save-xray-geo").addEventListener("click", saveGeoCatalog);
     $("#managed-plan-preview").addEventListener("click", previewManagedPlan);
     $("#managed-plan-json").addEventListener("input", () => { $("#managed-plan-result").value = ""; $("#managed-plan-status").textContent = ""; });
     $("#install-xray").addEventListener("click", installXray);
@@ -1739,15 +1789,8 @@
       const remove = event.target.closest("[data-xray-remove]"); if (!remove) return;
       state.xray[remove.dataset.xrayRemove].splice(Number(remove.dataset.xrayIndex), 1); renderXrayItems();
     }));
-    $("#add-xray-geofile").addEventListener("click", () => {
-      const tag = $("#xray-geofile-tag").value.trim(), filename = $("#xray-geofile-file").value.trim(), url = $("#xray-geofile-url").value.trim();
-      if (!tag || !filename || !url) { toast("Укажите tag, имя файла и HTTPS URL", true); return; }
-      state.xray.geofiles = state.xray.geofiles.filter((item) => item.tag !== tag);
-      state.xray.geofiles.push({ tag, filename, url, enabled: true, auto_update: true, update_interval: $("#xray-geofile-interval").value, updated_at: 0 });
-      $("#xray-geofile-tag").value = ""; $("#xray-geofile-file").value = ""; $("#xray-geofile-url").value = ""; renderXrayGeofiles();
-    });
     $("#refresh-all-xray-geofiles").addEventListener("click", async () => {
-      try { const result = await api("xray/geofiles/refresh-all", { method: "POST" }); toast(`Обновлено GeoFiles: ${(result.refreshed || []).length}`); await loadXray(); }
+      try { const result = await api("xray/geofiles/refresh-all", { method: "POST" }); if (result.errors?.length) throw new Error(result.errors.map(x=>x.error).join("; ")); toast(`Обновлено GeoFiles: ${(result.refreshed || []).length}`); await loadXray(); }
       catch (error) { toast(error.message, true); }
     });
     $("#xray-geofiles").addEventListener("click", (event) => { const button = event.target.closest("[data-refresh-xray-geofile]"); if (button) refreshXrayGeofile(button.dataset.refreshXrayGeofile); });
@@ -2264,6 +2307,22 @@
       message.textContent = "";
       modal.close();
     }
+
+    const isolatedPlanButton = $("#q-route-plan");
+    isolatedPlanButton.hidden = capabilities.routing?.preview !== true;
+    isolatedPlanButton.onclick = () => {
+      const current = open("План отдельной маршрутизации", `<p>Это только черновик отдельного qWDTT-процесса. Подключённая панель не может менять общий Xray, устанавливать WARP или обновлять файлы хоста. Для применения нужен выделенный контроллер, который пока не подключён.</p><label>Черновик маршрута<textarea id="q-route-draft" rows="12" spellcheck="false" style="width:100%"></textarea></label><button id="q-route-check" class="q-primary" type="button">Проверить черновик</button><pre id="q-route-result" style="white-space:pre-wrap"></pre>`);
+      $("#q-route-draft").value = JSON.stringify({version:1,mode:"standalone",listen_port:17890,default:"direct",egress:[],rules:[{egress:"block",domains:["example.org"],geosite:[],geoip:[]}]}, null, 2);
+      $("#q-route-draft").oninput = () => { $("#q-route-result").textContent = ""; };
+      $("#q-route-check").onclick = async () => {
+        const draft = $("#q-route-draft").value;
+        try {
+          const result = await attachedRequest("sidecar/preview", JSON.parse(draft));
+          if (current !== generation || !modal.open || $("#q-route-draft").value !== draft) return;
+          $("#q-route-result").textContent = JSON.stringify(result, null, 2);
+        } catch(error) { if (current === generation && modal.open) message.textContent = error.message; }
+      };
+    };
 
     async function exportProfile(user) {
       if (saving || $("#q-refresh").disabled || !requireManagement("export_profile")) return;

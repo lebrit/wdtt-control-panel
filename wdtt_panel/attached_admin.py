@@ -30,8 +30,10 @@ LIMIT_SOURCE = "stock v1.5.1"
 HEX64 = re.compile(r"[0-9a-f]{64}")
 TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/=-]{16,4096}")
 MAX_INT = (1 << 63) - 1
+from .managed_setup import normalize as normalize_sidecar, compile_config as compile_sidecar, plan_hash as sidecar_hash, PlanError as SidecarError
 ROUTES = {
     "capabilities": "GET", "overview": "GET", "users": "GET", "telemetry": "GET",
+    "sidecar/preview": "POST",
     "users/create": "POST", "users/update": "POST",
     "users/deactivate": "POST", "users/activate": "POST",
     "users/delete": "POST", "users/unbind-device": "POST", "users/profile": "POST",
@@ -353,6 +355,8 @@ class AttachedAdmin:
                 "metrics": {"host": False, "route_health": False, "relay_health": False,
                             "traffic_counters": True, "quotas": False, "speed": False},
                 "system_actions": False,
+                "routing": {"preview": True, "apply": False, "geo_update": False, "warp_setup": False,
+                            "managed_sidecar_provisioned": False},
             },
             "metrics_available": False,
             "generated_password_limit": PASSWORD_LIMIT,
@@ -523,6 +527,14 @@ class AttachedAdmin:
             return self.capabilities(telemetry=self.telemetry_view() if self.telemetry_enabled else None)
         if route == "telemetry":
             return self.telemetry_view()
+        if route == "sidecar/preview":
+            try:
+                plan = normalize_sidecar(payload)
+                return {"normalized": plan, "config": compile_sidecar(plan), "hash": sidecar_hash(plan),
+                        "mutates_host": False, "apply_available": False,
+                        "note": "Owner-provisioned dedicated controller and validated local egress/GeoFiles required"}
+            except (SidecarError, ValueError, RecursionError, TypeError) as exc:
+                raise AttachedError(400, "invalid_sidecar_plan", "Invalid isolated routing plan") from exc
         if route == "overview":
             return self.overview()
         if route == "users":
