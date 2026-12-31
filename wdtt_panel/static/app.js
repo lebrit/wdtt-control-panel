@@ -1836,8 +1836,16 @@
     const sameOrigin = expectedUrl.origin === location.origin && !expectedUrl.username && !expectedUrl.password && !expectedUrl.hash;
     const secureReceiptOrigin = sameOrigin && window.isSecureContext === true &&
       (expectedUrl.protocol === "https:" || (expectedUrl.protocol === "http:" && loopback));
-    if (!sameOrigin || (receiptClock !== null && !secureReceiptOrigin)) throw new Error("Untrusted mutation origin");
+    // Every authenticated attached request, including reads and exports, uses
+    // this guard; no profile token, cookie, CSRF or plan crosses remote HTTP.
+    if (!secureReceiptOrigin) throw new Error("Untrusted attached origin");
     const response = await fetch(expectedUrl.href, init);
+    let trustedResponse = false;
+    try {
+      const actualUrl = new URL(response.url);
+      trustedResponse = !response.redirected && response.type === "basic" && actualUrl.href === expectedUrl.href;
+    } catch (_) { /* no authoritative URL */ }
+    if (!trustedResponse) throw new Error("Untrusted attached response");
     const data = await response.json();
     if (receiptClock !== null) {
       // Same-origin HTTPS panel/WSGI Date, not a local browser wall clock.
@@ -1846,12 +1854,7 @@
       // A server Date is evidence only from the same exact, nonredirected
       // authenticated origin. HTTP is allowed solely for secure-context local
       // test/development loopback, not arbitrary remote plain HTTP.
-      let trusted = false;
-      try {
-        const actualUrl = new URL(response.url);
-        trusted = secureReceiptOrigin && !response.redirected && response.type === "basic" && actualUrl.href === expectedUrl.href;
-      } catch (_) { /* no authoritative URL */ }
-      const parsed = trusted && typeof date === "string" && /^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(date) ? Date.parse(date) : NaN;
+      const parsed = typeof date === "string" && /^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(date) ? Date.parse(date) : NaN;
       receiptClock.serverDate = parsed;
       receiptClock.endMono = performance.now();
     }
@@ -2723,8 +2726,8 @@ ${names.join(", ")}`)) return;
       if (config !== null && config.mode !== "attached" && config.deployment?.mode !== "attached") {
         throw new Error("Неизвестный режим панели");
       }
-    } catch (_) {
-      $("#mode-pending p").textContent = "Не удалось определить режим панели. Проверьте подключение и сеанс.";
+    } catch (error) {
+      $("#mode-pending p").textContent = error.message === "Untrusted attached origin" ? "Для подключённой панели требуется HTTPS. Только локальный тестовый адрес может использовать HTTP." : "Не удалось определить режим панели. Проверьте подключение и сеанс.";
       $("#mode-pending a").hidden = false;
       return;
     }

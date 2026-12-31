@@ -95,25 +95,34 @@ async function run(){
   // request to the same loopback WSGI fixture. No network request reaches the
   // fake host. The insecure browser must stop before even the first mutation.
   const insecure=await browser.newContext({viewport:{width:390,height:844},locale:"ru-RU"});const remote=await insecure.newPage();
-  const fakeOrigin="http://192.0.2.1"; // TEST-NET-1; all requests intercepted, no actual connection
+  const fakeOrigin="http://192.0.2.1"; const remoteApiRequests=[]; // TEST-NET-1; all requests intercepted, no actual connection
   // Transplant only the synthetic local fixture's already established session;
   // no external login or credentials are used.
   for(const cookie of await c.cookies()) await insecure.addCookies([{name:cookie.name,value:cookie.value,url:fakeOrigin+"/private/",httpOnly:cookie.httpOnly,secure:false,sameSite:cookie.sameSite}]);
   await remote.route("**/*",async route=>{
     const incoming=new URL(route.request().url());
     if(incoming.origin!==fakeOrigin)return route.abort();
+    if(incoming.pathname.includes("/api/attached/")){remoteApiRequests.push(incoming.pathname);return route.abort()}
     const upstream=await route.fetch({url:service.origin+incoming.pathname+incoming.search,maxRedirects:0,headers:{...route.request().headers(),host:new URL(service.origin).host}});
-    await route.fulfill({response:upstream});
+    if(incoming.pathname.endsWith("/static/app.js")){
+      // Test-only exposure of the actual request function, never in shipped JS.
+      const js=await upstream.text();const marker="  function attachedPanel(config) {";assert(js.includes(marker));
+      await route.fulfill({response:upstream,body:js.replace(marker,"  window.__testAttachedRequest = attachedRequest;\n"+marker)});
+    } else await route.fulfill({response:upstream});
   });
   remote.on("dialog",d=>d.accept());
   await remote.goto(fakeOrigin+"/private/");
-  await remote.waitForFunction(()=>document.querySelector("#q-count")?.textContent?.trim()==="6");assert.equal(await remote.evaluate(()=>window.isSecureContext),false);
-  await remote.click("a[href='#users']");await remote.click("#q-bulk-create");await remote.fill("[name=prefix]","Insecure origin");await remote.fill("[name=quantity]","2");await remote.fill("[name=days]","30");await remote.fill("[name=max_devices]","2");await remote.click("#q-content form button");
-  await remote.waitForFunction(()=>document.querySelector("#q-bulk-result").textContent.includes("0 из 2"));assert.deepEqual(await service.counts(),afterRedirect);await insecure.close();
+  await remote.waitForFunction(()=>typeof window.__testAttachedRequest==="function");assert.equal(await remote.evaluate(()=>window.isSecureContext),false);
+  await remote.waitForFunction(()=>document.querySelector("#mode-pending p").textContent.includes("HTTPS"));
+  const blocked=await remote.evaluate(async()=>{
+    const calls=[["capabilities"],["overview"],["users"],["telemetry"],["users/profile",{id:"a".repeat(64)}],["sidecar/preview",{mode:"standalone"}],["users/create",{days:30},{startMono:performance.now()}]];
+    return Promise.all(calls.map(async args=>{try{await window.__testAttachedRequest(...args);return false}catch(e){return e.message==="Untrusted attached origin"}}));
+  });
+  assert(blocked.every(Boolean));assert.deepEqual(remoteApiRequests,[]);assert.deepEqual(await service.counts(),afterRedirect);await insecure.close();
   await p.click("a[href='#overview']");await p.waitForSelector("#q-telemetry:visible");assert.deepEqual(await p.locator("#q-telemetry-resources b").allTextContents(),["25%","50%","75%"]);
   assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);assert(!(await p.content()).includes("SYNTHETIC-DEMO")&&!(await p.content()).includes("SYNTHETIC-diag-shared"));
   assert.deepEqual(errors,[]);assert.deepEqual(external,[]);
-  console.log("Integrated WSGI+TLS-native bulk and optional telemetry PASS: 10 confirmed synthetic writes, false expiry, missing Date and redirect each pause after one request; remote HTTP blocks before a write; no overflow/external/page errors.");
+  console.log("Integrated WSGI+TLS-native bulk and optional telemetry PASS: 10 confirmed synthetic writes, false expiry, missing Date and redirect each pause after one request; remote HTTP blocks all authenticated GET/preview/profile/mutation requests before fetch; no overflow/external/page errors.");
   await c.close();
  }finally{if(browser)await browser.close();await service.stop()}
 }
