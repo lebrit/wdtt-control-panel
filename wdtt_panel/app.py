@@ -19,6 +19,7 @@ from typing import Any, Iterable
 from urllib.parse import parse_qs, quote
 from wsgiref.simple_server import WSGIServer, make_server
 
+from .attached_admin import AttachedAdmin, AttachedError, MAX_INPUT as ATTACHED_MAX_INPUT, ROUTES as ATTACHED_ROUTES
 from .core import ValidationError, normalize_hash, normalize_user_label, traffic_quota
 from .security import create_session, read_session, verify_csrf, verify_password
 
@@ -59,6 +60,13 @@ class RateLimiter:
 class Panel:
     def __init__(self) -> None:
         self.config = self.load_config()
+        self.mode = self.config.get("mode", "legacy")
+        if self.mode not in ("legacy", "attached"):
+            raise RuntimeError("Unknown panel deployment mode")
+        self.attached = (
+            AttachedAdmin(self.config.get("attached_admin"), self.config["session_secret"])
+            if self.mode == "attached" else None
+        )
         self.base = "/" + str(self.config["base_path"]).strip("/") + "/"
         self.rate_limiter = RateLimiter()
         self.init_state()
@@ -120,6 +128,14 @@ class Panel:
 
     def audit(self, environ: dict[str, Any], action: str, status: str, detail: str = "") -> None:
         remote = self.remote_addr(environ)
+        if self.attached is not None:
+            # Do not persist arbitrary (potentially secret-bearing) forwarded
+            # header text in the attached-mode audit log.
+            import ipaddress
+            try:
+                remote = str(ipaddress.ip_address(remote))
+            except ValueError:
+                remote = "unknown"
         username = str(environ.get("wdtt.user") or self.config["username"])
         with closing(sqlite3.connect(STATE_DB)) as db:
             db.execute(
@@ -136,6 +152,10 @@ class Panel:
     def __call__(self, environ: dict[str, Any], start_response: Any) -> Iterable[bytes]:
         path = str(environ.get("PATH_INFO") or "/")
         if path.startswith("/client/"):
+            if self.attached is not None:
+                # Legacy public subscription routes disclose credentials and use
+                # the local root helper. They do not exist in attached mode.
+                return self.response(start_response, "404 Not Found", b"Not found", "text/plain")
             return self.client_route(environ, start_response, path[8:])
         if path == self.base.rstrip("/"):
             return self.redirect(start_response, self.base)
@@ -216,7 +236,7 @@ class Panel:
         return self.redirect(start_response, self.base, set_cookie=secure)
 
     def api_v1_info_payload(self) -> dict[str, Any]:
-        return {
+        result = {
             "name": "WDTT Control Panel",
             "api_version": 1,
             "panel_version": str(self.config.get("version") or "0.0.0"),
@@ -246,6 +266,16 @@ class Panel:
                 "vk_hashes.export",
             ],
         }
+        if self.attached is not None:
+            result["mode"] = "attached"
+            result["deployment"] = self.attached.capabilities()
+            result["capabilities"] = [
+                "overview", "attached.capabilities", "attached.overview", "attached.users",
+                "attached.users.create", "attached.users.update", "attached.users.activate",
+                "attached.users.deactivate", "attached.users.delete", "attached.users.unbind-device",
+                "attached.users.profile",
+            ]
+        return result
 
     def api_v1_login(self, environ: dict[str, Any], start_response: Any) -> Iterable[bytes]:
         remote = self.remote_addr(environ)
@@ -298,6 +328,14 @@ class Panel:
             return self.json_response(start_response, 405, {"error": "Метод не поддерживается"})
         if method == "POST" and require_csrf and not self.valid_csrf(environ, session):
             return self.json_response(start_response, 403, {"error": "CSRF-проверка не пройдена"})
+        # Gate before any legacy route, parsing, helper invocation or metrics
+        # persistence. api_v1 delegates here after its existing bearer auth.
+        if self.attached is not None:
+            return self.attached_api(environ, start_response, route, method)
+        if route == "attached" or route.startswith("attached/"):
+            return self.json_response(start_response, 409, {
+                "ok": False, "code": "not_attached", "error": "Panel is not in attached mode",
+            })
         payload = self.read_json(environ) if method == "POST" else {}
         if route == "vk-hashes":
             if method == "GET":
@@ -430,7 +468,7 @@ class Panel:
                 payload[key] = self.config.get(key)
         if route == "xray/geofiles/refresh-all":
             payload["force"] = True
-        result = self.admin(action, payload)
+        result = self._legacy_admin(action, payload)
         status = 200 if result.get("ok") else 400
         if result.get("ok") and action == "overview":
             self.record_metrics(result.get("result") or {})
@@ -448,6 +486,55 @@ class Panel:
         if method == "POST":
             self.audit(environ, action, "ok" if result.get("ok") else "error", str(result.get("error") or ""))
         return self.json_response(start_response, status, result)
+
+    def attached_api(
+        self, environ: dict[str, Any], start_response: Any, route: str, method: str,
+    ) -> Iterable[bytes]:
+        if route == "overview":
+            target = "overview"
+        elif route.startswith("attached/"):
+            target = route[9:]
+        else:
+            return self.json_response(start_response, 409, {
+                "ok": False, "code": "unsupported_attached",
+                "error": "This legacy operation is unavailable in attached mode",
+            })
+        try:
+            if target not in ATTACHED_ROUTES:
+                raise AttachedError(404, "attached_route_not_found", "Attached API endpoint not found")
+            if ATTACHED_ROUTES[target] != method:
+                raise AttachedError(405, "method_not_allowed", f"Use {ATTACHED_ROUTES[target]}")
+            payload: dict[str, Any] = {}
+            if method == "POST":
+                try:
+                    length = int(environ.get("CONTENT_LENGTH") or "0")
+                    if not 0 <= length <= ATTACHED_MAX_INPUT:
+                        raise ValueError()
+                    body = environ["wsgi.input"].read(length)
+                    if len(body) != length:
+                        raise ValueError()
+                    def unique_object(pairs):
+                        obj = {}
+                        for key, value in pairs:
+                            if key in obj:
+                                raise ValueError()
+                            obj[key] = value
+                        return obj
+                    payload = json.loads(body or b"{}", object_pairs_hook=unique_object)
+                    if not isinstance(payload, dict):
+                        raise ValueError()
+                except (ValueError, UnicodeError, RecursionError):
+                    raise AttachedError(400, "invalid_input", "Invalid attached-mode JSON") from None
+            result = self.attached.dispatch(target, method, payload)
+        except AttachedError as exc:
+            if method == "POST" and target in ATTACHED_ROUTES:
+                self.audit(environ, "attached." + target, "error", exc.code)
+            return self.json_response(start_response, exc.status, {
+                "ok": False, "code": exc.code, "error": str(exc),
+            })
+        if method == "POST":
+            self.audit(environ, "attached." + target, "ok")
+        return self.json_response(start_response, 200, {"ok": True, "result": result})
 
     def api_v1(
         self,
@@ -474,6 +561,12 @@ class Panel:
             "users/auto": "users/create-auto",
         }.get(route, route)
         return self.api(environ, start_response, legacy_route, session, require_csrf=False)
+
+    def _legacy_admin(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        # Defence in depth for future handlers accidentally bypassing api().
+        if self.attached is not None:
+            return {"ok": False, "error": "Root helper is disabled in attached mode"}
+        return self.admin(action, payload)
 
     @staticmethod
     def admin(action: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -659,7 +752,7 @@ class Panel:
     def personal_user(self, token: str) -> dict[str, Any] | None:
         if len(token) != 64 or any(char not in "0123456789abcdef" for char in token):
             return None
-        result = self.admin("users.list", {})
+        result = self._legacy_admin("users.list", {})
         root = result.get("result") if result.get("ok") else {}
         if not isinstance(root, dict):
             return None
@@ -857,7 +950,7 @@ class Panel:
         hashes = self.list_vk_hashes().get("hashes") or []
         if not hashes:
             raise ValidationError("Библиотека VK-хешей пуста")
-        return self.admin(
+        return self._legacy_admin(
             "users.create",
             {
                 "label": label,
@@ -868,7 +961,7 @@ class Panel:
         )
 
     def qwdtt_subscription(self) -> dict[str, Any]:
-        users_result = self.admin("users.list", {})
+        users_result = self._legacy_admin("users.list", {})
         root = users_result.get("result") if users_result.get("ok") else {}
         users = root.get("users") if isinstance(root, dict) else []
         users = [user for user in users if isinstance(user, dict) and user.get("password")]
@@ -959,6 +1052,7 @@ class Panel:
         replacements = {
             "{{BASE}}": self.base,
             "{{CSRF}}": csrf,
+            "{{MODE}}": self.mode,
             "{{USER}}": escape_html(str(session.get("u") or "")),
             "{{PUBLIC_HOST}}": escape_html(str(self.config["public_host"])),
             "{{HTTPS_PORT}}": str(self.config.get("https_port") or 443),
@@ -1002,7 +1096,7 @@ class Panel:
     @classmethod
     def json_response(cls, start_response: Any, status: int, data: dict[str, Any]) -> Iterable[bytes]:
         body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
-        labels = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 429: "Too Many Requests"}
+        labels = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 409: "Conflict", 429: "Too Many Requests", 500: "Internal Server Error", 502: "Bad Gateway", 503: "Service Unavailable"}
         return cls.response(start_response, f"{status} {labels.get(status, 'Error')}", body, "application/json; charset=utf-8")
 
     def redirect(

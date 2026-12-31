@@ -4,15 +4,107 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="csrf-token" content="{{CSRF}}">
+  <meta name="panel-mode" content="{{MODE}}">
   <meta name="base-path" content="{{BASE}}">
   <meta name="public-host" content="{{PUBLIC_HOST}}">
   <meta name="https-port" content="{{HTTPS_PORT}}">
   <meta name="panel-version" content="{{VERSION}}">
   <title>WDTT Control</title>
-  <link rel="stylesheet" href="{{BASE}}static/app.css?v={{VERSION}}-android1">
+  <link rel="stylesheet" href="{{BASE}}static/app.css?v={{VERSION}}-ui2">
 </head>
-<body>
-  <div id="toast" class="toast" hidden></div>
+<body class="login-body">
+  <div id="toast" class="toast" role="status" hidden></div>
+  <main id="mode-pending" class="login-card" role="status">
+    <h1>WDTT Control</h1><p>Проверяем режим панели…</p>
+    <a href="{{BASE}}" hidden>Повторить вход</a>
+  </main>
+
+  <template id="attached-view">
+    <header class="q-mast">
+      <div class="q-width q-bar">
+        <div class="q-brand">
+          <svg viewBox="0 0 36 36" width="36" height="36" aria-hidden="true">
+            <rect width="36" height="36" rx="11" fill="currentColor"/>
+            <path d="M7 11 13 25 18 14 23 25 29 11" fill="none" stroke="#09232a" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round"/>
+          </svg>qWDTT
+        </div>
+        <nav aria-label="Разделы"><a href="#overview" data-icon="grid">Обзор</a><a href="#users" data-icon="people">Пользователи</a></nav>
+        <div class="q-tools">
+          <span class="q-host">{{PUBLIC_HOST}}</span>
+          <a class="panel-android-link" data-android-release href="https://github.com/lebrit/wdtt-control-panel-android/releases" target="_blank" rel="noopener noreferrer" title="Android-приложение на GitHub Releases">Android ↗</a>
+          <button id="q-theme" type="button"></button>
+          <button id="q-logout" type="button" aria-label="Выйти, {{USER}}" title="Выйти" data-icon="exit"></button>
+        </div>
+      </div>
+    </header>
+    <main class="q-width">
+      <div class="q-heading">
+        <div><h1 id="q-title">Обзор сети</h1><div id="q-sync"></div></div>
+        <div class="q-tools">
+          <button id="q-refresh" data-icon="refresh" title="Обновить" aria-label="Обновить"></button>
+          <button id="q-create" class="q-primary" data-icon="plus" aria-label="Добавить пользователя" title="Добавить пользователя" hidden>Добавить<span> пользователя</span></button>
+        </div>
+      </div>
+      <p role="alert" id="q-error" hidden></p>
+      <section id="q-dashboard" aria-label="Состояние сети">
+        <div class="q-metrics">
+          <article class="q-card q-server">
+            <h2 data-icon="server">Сервер qWDTT</h2>
+            <strong id="q-api">Проверка…</strong><small>Доступ к API управления</small>
+            <svg viewBox="0 0 130 116" class="q-rack" fill="none" aria-hidden="true">
+              <defs>
+                <linearGradient id="top" x2="1" y2="1"><stop stop-color="#41898f"/><stop offset="1" stop-color="#194856"/></linearGradient>
+                <g id="unit" stroke="#68d5c9" stroke-linejoin="round" stroke-width="1.2">
+                  <path d="M14 30 66 6 116 29 64 54Z" fill="url(#top)"/>
+                  <path d="M14 30V46L64 70V54Z" fill="#143341"/><path d="M64 54 116 29V45L64 70Z" fill="#205665"/>
+                  <path d="M22 42 39 50M47 54l2 1m5 2 2 1" stroke="#8ffde5" stroke-width="3" stroke-linecap="round"/>
+                </g>
+              </defs>
+              <use href="#unit" y="40"/><use href="#unit" y="20"/><use href="#unit"/>
+            </svg>
+          </article>
+          <article class="q-card"><h2 data-icon="people">Пользователи</h2><strong id="q-count">—</strong><small id="q-limit">Лимит неизвестен</small></article>
+          <article class="q-card"><h2 data-icon="devices">Устройства</h2><strong id="q-devices">—</strong><small id="q-active">Нет данных об активности</small></article>
+        </div>
+        <div class="q-grid">
+          <article class="q-card">
+            <div class="q-between"><h2>Трафик по профилям</h2><span id="q-volume"></span></div>
+            <div class="q-legend"><span>Получено</span><span>Отправлено</span></div>
+            <div id="q-chart"></div>
+            <small id="q-chart-note"></small>
+          </article>
+          <article class="q-card q-network">
+            <div class="q-between"><h2>Схема сети</h2><span class="q-tag">Иллюстрация</span></div>
+            <div class="q-map" aria-label="Условная схема возможных маршрутов; фактические маршруты не определяются">
+              <span><i class="q-map-origin"></i>Вход</span>
+              <svg viewBox="0 0 150 100" preserveAspectRatio="none" aria-hidden="true">
+                <path d="M0 50H49C82 50 62 12 96 12H146M49 50C82 50 62 88 96 88H146" stroke="currentColor" stroke-dasharray="5 5" stroke-width="2" fill="none"/>
+                <path d="M138 6 146 12 138 18M138 82 146 88 138 94" fill="none" stroke="currentColor" stroke-width="2"/>
+              </svg>
+              <span><i class="q-map-path-a"></i>Путь A</span><span><i class="q-map-path-b"></i>Путь B</span>
+            </div>
+            <p>Условная схема. Реальные маршруты и состояние туннелей недоступны.</p>
+            <small>Нагрузка сервера, скорость и квоты недоступны.</small>
+          </article>
+        </div>
+      </section>
+      <section class="q-card q-directory" aria-label="Список пользователей">
+        <div class="q-between" id="q-preview"><h2>Пользователи</h2><a href="#users">Все пользователи →</a></div>
+        <div id="q-filters" hidden>
+          <input type="search" aria-label="Поиск по имени" id="q-search" placeholder="Поиск по имени">
+          <select id="q-filter" aria-label="Фильтр доступа"><option value="">Все статусы</option><option>Включён</option><option>Отключён</option><option>Истёк</option></select>
+        </div>
+        <div id="q-list"></div>
+      </section>
+      <footer>qWDTT · v{{VERSION}} · Подключение через API</footer>
+    </main>
+    <dialog id="q-modal" aria-labelledby="q-modal-title">
+      <div class="q-between"><h2 id="q-modal-title"></h2><button data-icon="close" aria-label="Закрыть" id="q-close"></button></div>
+      <div id="q-content"></div>
+      <p id="q-message" role="status"></p>
+    </dialog>
+  </template>
+  <template id="legacy-view">
   <aside class="sidebar">
     <button id="sidebar-toggle" class="sidebar-toggle" type="button" aria-expanded="true" aria-label="Свернуть боковое меню" title="Свернуть боковое меню"><span id="sidebar-toggle-icon" aria-hidden="true">‹</span></button>
     <div class="brand"><span class="brand-mark small">W</span><div><strong>WDTT</strong><small>CONTROL</small></div></div>
@@ -324,6 +416,7 @@
     </form>
   </dialog>
 
-  <script src="{{BASE}}static/app.js?v={{VERSION}}" defer></script>
+  </template>
+  <script src="{{BASE}}static/app.js?v={{VERSION}}-ui1" defer></script>
 </body>
 </html>

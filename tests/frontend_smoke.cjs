@@ -1,0 +1,329 @@
+// Local browser smoke test. Run with Node >= 18, Playwright and its Chromium installed.
+const { chromium } = require("playwright");
+const { createServer } = require("node:http");
+const { readFileSync, mkdirSync } = require("node:fs");
+const { execFileSync } = require("node:child_process");
+const assert = require("node:assert/strict");
+const path = require("node:path");
+const root = path.resolve(__dirname, "..");
+const base = "/test-console/";
+const baseline = process.argv.includes("--baseline");
+const out = path.join(root, ".tools", "browser-qa");
+mkdirSync(out, { recursive: true });
+process.chdir(out);
+function read(file) {
+  const relative = "wdtt_panel/" + file;
+  return baseline ? execFileSync("git", ["-c", "safe.directory=" + root.replaceAll("\\", "/"), "show", "20ac69d:" + relative], {cwd: root, encoding:"utf8"}) :
+    readFileSync(path.join(root, relative), "utf8");
+}
+
+const assets = { "static/app.css": read("static/app.css"), "static/app.js": read("static/app.js") };
+const html = read("templates/index.html").replaceAll("{{BASE}}", base).replaceAll("{{PUBLIC_HOST}}", "panel.example.test")
+  .replaceAll("{{VERSION}}", baseline ? "0.13.0" : "0.14.0").replaceAll("{{USER}}", "demo").replaceAll("{{CSRF}}", "test-token");
+const login = read("templates/login.html").replaceAll("{{BASE}}", base).replaceAll("{{ERROR}}", "");
+const caps = {
+  users: {list:true, create:true, update:true, deactivate:true, activate:true, delete:true, unbind_device:true, export_profile:true},
+  metrics: {traffic_counters:true, host:false, speed:false, quotas:false, route_health:false}, system_actions:false
+};
+const deployment = {mode:"attached", capabilities:caps, metrics_available:false};
+const fixtures = [["Demo phone A", 18642, 3281], ["Demo laptop", 10120, 4581], ["Demo phone B", 7351, 2879],
+  ["Demo tablet", 5427, 1160], ["Demo desktop", 2478, 1770], ["Demo archive", 0, 0]];
+const users = fixtures.map(([label, down, up], i) => ({
+  id: String(i).repeat(64), label, vk_hash:null, ports:null, raw_port:56003, direct_port:null, max_devices:3,
+  device_ids: i === 5 ? [] : i < 3 ? ["a".repeat(64), "b".repeat(64)] : ["c".repeat(64)], expires_at:i%2 ? 0 : 1956528000,
+  is_deactivated:i===5, down_bytes:down*1048576, up_bytes:up*1048576, active_devices:i<3 ? 1 : 0
+}));
+const legacy = {
+  overview: {service:{exists:true,active:true,ip_forward:"1",binary:true},stats:{active:2,total:5,up_gb:"0.10",down_gb:"0.20"},
+    users:6,devices:8,system:{cpu_percent:18.4,memory:{total:2147483648,used:805306368,percent:37.5},load_average:[0.25]},
+    disk:{total:21474836480,used:5368709120,percent:25},certificate:{exists:true,local_tls_ok:true,listening:true}},
+  history: {points:[2,1,1,2,2,3,4,3,3,4,5,4,3,2,1,2].map((n,i)=>[1700000000+i*30,n])},
+  users:{users:[],admins:[],limit:10}, "vk-hashes":{hashes:[]}, "panel/version":{current:"0.13.0"}
+};
+let mode = baseline ? "legacy" : "attached";
+const requests = [], errors = [];
+const profile = "qwdtt://config?peer=t.test%3A56000&pass=mock-export-only&raw=56003";
+const server = createServer(async (req,res)=>{
+  const url = new URL(req.url,"http://127.0.0.1");
+  const route = url.pathname.slice(base.length);
+  const respond = (type,body,status=200)=>{
+    res.writeHead(status,{"Content-Type":type+"; charset=utf-8","Cache-Control":"no-store",
+      "Content-Security-Policy":"default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"});
+    res.end(body);
+  };
+  if(url.pathname==="/favicon.ico") return respond("image/png","",204);
+  if (Object.hasOwn(assets,route)) return respond(route.endsWith("css")?"text/css":"application/javascript",assets[route]+(route.endsWith("css")?"\n#fixture-label{font:600 12px system-ui;color:#885000;background:#ffedc9;border-radius:6px;padding:4px 8px;white-space:nowrap;letter-spacing:0}@media(max-width:600px){#fixture-label{font-size:10px;padding:4px}}":""));
+  if(route==="login" && req.method==="POST"){
+    res.writeHead(303,{"Set-Cookie":"fixture=1; HttpOnly; SameSite=Strict; Path="+base,"Location":base});return res.end();
+  }
+  if(!route) return respond("text/html",req.headers.cookie==="fixture=1"?html.replaceAll("{{MODE}}",mode==="legacy"?"legacy":"attached"):login);
+  let body="";
+  for await (const chunk of req) body+=chunk;
+  const post=req.method==="POST";
+  if (req.headers.cookie!=="fixture=1" || (post && req.headers["x-csrf-token"]!=="test-token")) errors.push("Session/CSRF missing");
+  const name=route.replace(/^api\//,"");
+  requests.push({name,post,body:body?JSON.parse(body):{}});
+  const result=(data)=>respond("application/json",JSON.stringify({ok:true,result:data}));
+  if(mode==="conflict" && name==="attached/capabilities") return respond("application/json",'{"ok":false,"code":"conflict"}',409);
+  if(mode==="legacy" && Object.hasOwn(legacy,name)) return result(legacy[name]);
+  if(mode==="unknown") return result({});
+  if(mode!=="legacy" && name==="attached/capabilities") return result(deployment);
+  if(mode!=="legacy" && name==="attached/overview") return result({deployment,admin_api_reachable:true,
+    users:6,devices:8,active_devices:3,generated_password_limit:10,stats:null,host_metrics:null,tunnel_health:null,quota:null});
+  if(mode!=="legacy" && name==="attached/users") return result({mode:"attached",users,password_limit:10,limit_source:"stock v1.5.1"});
+  if(post && name==="attached/users/profile") return result({id:users[0].id,qwdtt_url:profile,rawPort:56003,directPort:null});
+  if(post && /^attached\/users\/(create|update|delete|deactivate|activate|unbind-device)$/.test(name)) return result({});
+  errors.push("Unexpected request "+name);
+  respond("application/json","{}",404);
+});
+
+// Decode the fixture's single data block (QR version 4-L, byte mode) from rendered pixels.
+function readFixtureCode(canvas) {
+  const size = 33;
+  const scale = canvas.width / (size+8);
+  const ctx = canvas.getContext("2d");
+  const pixels=ctx.getImageData(0,0,canvas.width,canvas.height).data;
+  const pixel = (x,y)=>Number(pixels[4*((y+4.5)*scale*canvas.width+(x+4.5)*scale)]===0);
+  const mask = ((pixel(2,8)*4 + pixel(3,8)*2 + pixel(4,8)) ^ 5);
+  let bits="";
+  for(let x=size-1,up=true;x>0;x-=2,up=!up){
+    if(x===6) x--;
+    for(let i=0;i<size;i++){
+      const r=up ? size-i-1 : i;
+      for(const c of [x,x-1]){
+        if(r===6 || c===6 || (r<9 && (c<9 || c>=25)) || (r>=25 && c<9) ||
+           (Math.abs(c-26)<=2 && Math.abs(r-26)<=2)) continue;
+        const p=r*c, sum=p%2+p%3;
+        const flip=[(r+c)%2,r%2,c%3,(r+c)%3,(Math.floor(r/2)+Math.floor(c/3))%2,
+          sum,sum%2,(p%3+(r+c)%2)%2][mask]===0;
+        bits+=String(pixel(c,r)^flip);
+      }
+    }
+  }
+  if(bits.slice(0,4)!=="0100") return null;
+  const length=parseInt(bits.slice(4,12),2);
+  return bits.slice(12,12+length*8).match(/.{8}/g).map(b=>String.fromCharCode(parseInt(b,2))).join("");
+}
+
+async function run(){
+  await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
+  const origin="http://127.0.0.1:"+server.address().port;
+  const browser=await chromium.launch();
+  try {
+    const page=await browser.newPage({locale:"ru-RU",timezoneId:"UTC",viewport:{width:1440,height:1000}});
+    page.setDefaultTimeout(4500);
+    page.on("pageerror", e=>errors.push(e.message));
+    page.on("console",m=>{
+      if(mode==="conflict" && m.location().url.endsWith("/attached/capabilities") && m.text().includes("409")) {
+        console.log("Expected simulated 409, verify no legacy bootstrap");return;
+      }
+      if(["error","warning"].includes(m.type())) errors.push(m.text())
+    });
+    await page.route("**/*",route=>{
+      if(new URL(route.request().url()).origin===origin) return route.continue();
+      errors.push("External request");return route.abort();
+    });
+    const check=async width=>{
+      await page.setViewportSize({width,height:width>900?1000:844});
+      await page.evaluate(async ()=>{
+        await document.fonts.ready;
+        await Promise.allSettled(document.getAnimations().filter(a=>a instanceof CSSTransition).map(a=>a.finished));
+      });
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,"Horizontal overflow at "+width);
+    };
+    const shot=async (name,width)=>{
+      await check(width);
+      await page.evaluate(()=>{
+        const tag=document.createElement("span");tag.id="fixture-label";tag.textContent="Тестовые данные";
+        const target=document.querySelector(".q-brand")||document.querySelector(".top-actions");
+        target.append(tag);
+      });
+      await page.screenshot({path:path.join(out,name+"-"+width+".png"),fullPage:true,animations:"disabled"});
+      await page.evaluate(()=>document.querySelector("#fixture-label").remove());
+    };
+    const androidReleases="https://github.com/lebrit/wdtt-control-panel-android/releases";
+    const verifyAndroidLink=async({popup=false}={})=>{
+      const a=page.locator("a[data-android-release]");
+      assert.equal(await a.count(),1);
+      assert(await a.isVisible(),"Android release link is visible");
+      assert.equal(await a.getAttribute("href"),androidReleases);
+      assert.equal(await a.getAttribute("target"),"_blank");
+      assert.deepEqual((await a.getAttribute("rel")).split(/\s+/).sort(),["noopener","noreferrer"]);
+      if(popup){
+        let referrer, intercepted=false;
+        await page.context().route(androidReleases, async route=>{
+          intercepted=true; referrer=route.request().headers().referer;
+          await route.fulfill({contentType:"text/html",body:"<title>Test Android release</title>"});
+        });
+        const [opened]=await Promise.all([page.waitForEvent("popup"),a.click()]);
+        await opened.waitForLoadState("domcontentloaded");
+        assert(intercepted); assert.equal(referrer,undefined);
+        assert.equal(await opened.evaluate(()=>window.opener),null);
+        await opened.close();
+        await page.context().unroute(androidReleases);
+      }
+    };
+    await page.goto(origin+base);
+    if(!baseline) await verifyAndroidLink();
+    await page.fill("[name=username]","demo");
+    await page.fill("[name=password]","fixture");
+    await page.click("button[type=submit]");
+    if(baseline){
+      await page.waitForSelector("#service-dot.ok");
+      await page.waitForLoadState("networkidle");
+      await shot("before",1440);
+      await shot("before",390);
+    } else {
+      await page.waitForSelector("#q-api.q-ok");
+      await verifyAndroidLink({popup:true});
+      assert.equal(await page.locator("#tab-system, #tab-xray, #logout-form").count(),0);
+      assert.equal(await page.locator("#q-count").textContent(),"6");
+      assert.equal(await page.locator(".q-line").count(),5);
+      assert(!requests.some(r=>r.name.endsWith("/profile")));
+      for(const width of [1440,768,390,360]) await shot("overview",width);
+      await page.click("#q-theme");
+      await shot("light",1440);
+      await page.click("a[href='#users']");
+      await page.waitForSelector("#q-search");
+      for(const width of [1440,768,390,360]) await shot("users",width);
+      await page.fill("#q-search","phone a");
+      assert.equal(await page.locator(".q-row").count(),1);
+      await page.click("[data-export]");
+      await page.waitForSelector("#q-content canvas");
+      assert.equal(await page.locator("#q-content canvas").evaluate(readFixtureCode),profile);
+      assert.deepEqual(requests.at(-1),{name:"attached/users/profile",post:true,body:{id:users[0].id}});
+      assert(!((await page.content()).includes(profile)));
+      await page.evaluate(()=>Object.defineProperty(navigator,"clipboard",{value:{writeText:async text=>{window.copied=text}}}));
+      await page.click("#q-content button");
+      assert.equal(await page.evaluate(()=>window.copied),profile);
+      await page.click("#q-content summary");
+      assert.equal(await page.inputValue("#q-content textarea"),profile);
+      await page.keyboard.press("Escape");
+      assert.equal(await page.locator("#q-content *").count(),0);
+      assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes("mock-export-only")),false);
+      let release;
+      const hold=new Promise(resolve=>{release=resolve});
+      await page.route("**/attached/users/profile",async route=>{await hold;await route.continue()},{times:1});
+      await page.click("[data-export]");
+      await page.click("#q-close");
+      const received=page.waitForResponse("**/attached/users/profile");
+      release();
+      await received;
+      await page.waitForLoadState("networkidle");
+      assert.equal(await page.locator("#q-content *").count(),0);
+      const posted = async (action,body) => {
+        await page.waitForSelector("#q-modal",{state:"hidden"});
+        await page.waitForSelector("#q-refresh:enabled");
+        assert.deepEqual(requests.filter(r=>r.post).at(-1),{name:"attached/users/"+action,post:true,body});
+      };
+      await page.click("[data-details]");
+      await page.fill("[name=label]","Новая метка");
+      await page.fill("[name=days]","7");
+      await page.click("#q-content form button");
+      await posted("update",{id:users[0].id,label:"Новая метка",days:7});
+      await page.click("#q-create");
+      assert.equal(await page.locator("[name=ports]").count(),0);
+      assert.equal(await page.getAttribute("[name=days]","max"),"365");
+      await page.fill("[name=label]","Демо");
+      await page.click("#q-content form button");
+      await posted("create",{label:"Демо"});
+      page.on("dialog", dialog=>dialog.accept());
+      for (const [title,key,extra] of [["Отвязать устройство …aaaaaa","unbind-device",{device_id:"a".repeat(64)}],
+        ["Отключить доступ","deactivate",{}],["Удалить пользователя","delete",{}]]) {
+        await page.click("[data-details]");
+        await page.getByText(title,{exact:true}).click();
+        await posted(key,{id:users[0].id,...extra});
+      }
+      await page.fill("#q-search","");
+      await page.selectOption("#q-filter",{label:"Отключён"});
+      await page.click("[data-details]");
+      await page.getByText("Включить доступ",{exact:true}).click();
+      await posted("activate",{id:users[5].id});
+      // Ambiguous create must be reconciled, including after closing the dialog.
+      const simulate = async (path,json) => page.route("**/attached/"+path,route=>route.fulfill({json}),{times:1});
+      await simulate("users/create",{ok:false,code:"native_outcome_unknown"});
+      await page.click("#q-create");
+      await page.fill("[name=label]","Test");
+      await page.click("#q-content form button");
+      await page.waitForSelector("#q-error");
+      assert(await page.isDisabled("#q-content form button"));
+      await page.keyboard.press("Escape");
+      assert(!await page.isVisible("#q-create"));
+      for(const code of ["native_auth_failed","native_tls_failed","native_tls_pin_mismatch",null]){
+        await simulate("overview",{ok:true,result:{deployment,admin_api_reachable:code ? false : null,admin_api_error_code:code}});
+        const count=requests.length;
+        await page.click("#q-refresh");
+        await page.waitForSelector("#q-refresh:enabled");
+        assert(!await page.isVisible("#q-create"));
+        assert.equal(await page.textContent("#q-api"),code ? "API недоступен" : "Нет данных");
+        await page.evaluate(()=>document.dispatchEvent(new Event("visibilitychange")));
+        await page.waitForLoadState("networkidle");
+        assert.equal(requests.length,count,"no user-list request or background retry after failed overview");
+      }
+      await page.click("#q-refresh");
+      await page.waitForSelector("#q-api.q-ok",{state:"attached"});
+      assert(await page.isVisible("#q-create"));
+      await page.selectOption("#q-filter","");
+      for(const response of [
+        {id:users[1].id,qwdtt_url:profile,rawPort:56003},
+        {id:users[0].id,qwdtt_url:profile,rawPort:null},
+        {id:users[0].id,qwdtt_url:profile+"&dk=private",rawPort:56003}
+      ]){
+        await simulate("users/profile",{ok:true,result:response});
+        await page.locator("[data-export]").first().click();
+        await page.getByText("Не удалось получить профиль.").waitFor();
+        assert.equal(await page.locator("#q-content canvas").count(),0);
+        await page.click("#q-close");
+      }
+      // Only a full counter pair contributes. A masked device ID cannot be submitted.
+      users[0].device_ids=["•••"];
+      users[0].down_bytes=null;
+      await page.click("#q-refresh");
+      await page.waitForSelector("#q-refresh:enabled");
+      assert.equal(await page.textContent("#q-volume"),"");
+      await page.selectOption("#q-filter","");
+      await page.locator("[data-details]").first().click();
+      assert.equal(await page.getByText(/Отвязать устройство/).count(),0);
+      await page.keyboard.press("Escape");
+      caps.users={list:true};
+      caps.metrics={};
+      users[0].label="<>"+ "a".repeat(90);
+      await page.click("#q-refresh");
+      await page.waitForSelector("#q-refresh:enabled");
+      await page.selectOption("#q-filter","");
+      await check(360);
+      assert.equal(await page.locator("[data-export],#q-create:visible,.q-line").count(),0);
+      assert.equal(await page.textContent("#q-chart"),"Счётчики недоступны");
+      await page.locator("[data-details]").first().click();
+      assert.equal(await page.locator("#q-content button").count(),0);
+      await page.keyboard.press("Escape");
+      assert(requests.every(r=>r.name.startsWith("attached/")));
+      await page.route("**/attached/overview",route=>route.fulfill({json:{ok:false,error:"private hint"}}),{times:1});
+      await page.click("#q-refresh");
+      await page.waitForSelector("#q-error");
+      assert.equal(await page.textContent("#q-api"),"Нет данных");
+      assert(!((await page.content()).includes("private hint")));
+      mode="unknown";
+      await page.reload();
+      await page.waitForSelector("#mode-pending a");
+      assert.equal(await page.locator("#tab-system, #q-dashboard").count(),0);
+      mode="conflict";
+      await page.reload();
+      await page.waitForSelector("#mode-pending a");
+      assert.equal(await page.locator("#tab-system, #q-dashboard").count(),0);
+      assert(requests.every(r=>r.name.startsWith("attached/")));
+      mode="legacy";
+      await page.reload();
+      await page.waitForSelector("#service-dot.ok");
+      await verifyAndroidLink();
+      await page.click("[data-tab=users]");
+      await page.waitForSelector("#tab-users.active");
+      await page.click("[data-tab=dashboard]");
+      await page.waitForSelector("#tab-dashboard.active");
+      await page.waitForLoadState("networkidle");
+    }
+    assert.deepEqual(errors,[]);
+    console.log("PASS",baseline ? "baseline" : "attached + legacy",requests.length,"requests, no unexpected requests, JS or console errors");
+  } finally {await browser.close()}
+}
+run().catch(e=>{console.error(e);process.exitCode=1}).finally(()=>{server.close();server.closeAllConnections()});
