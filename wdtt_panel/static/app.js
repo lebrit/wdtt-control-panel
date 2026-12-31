@@ -2024,12 +2024,14 @@
       const egresses = Array.isArray(view?.egresses) ? view.egresses : [];
       const egressSection = $("#q-telemetry-egress");
       egressSection.hidden = cap.egress_health?.supported !== true && cap.connector_health?.supported !== true;
+      const egressCounts = {up:0,down:0,unknown:0,stale:0};
       const egressItems = egresses.map(item => {
         const scope = item.probe_scope === "egress" ? "Проверка выхода" :
           item.probe_scope === "connector" ? "Только соединитель" : "Область неизвестна";
         const itemState = tRecordState(item,fresh,now);
         const known = itemState === "known" && ["up","down"].includes(item.health);
         const up = known && item.health === "up";
+        egressCounts[known ? (up ? "up" : "down") : itemState === "stale" ? "stale" : "unknown"]++;
         const latency = up && typeof item.latency_ms === "number" && Number.isFinite(item.latency_ms) &&
           item.latency_ms >= 0 && item.latency_ms <= 60000 ? " · "+tNumber.format(item.latency_ms)+" мс" : "";
         const health = known ? (up ? "Проверка успешна" : "Проверка не прошла") :
@@ -2038,15 +2040,24 @@
           scope+" · "+tTimestamp(item.observed_at)+(known && !up && tReason[item.reason_code] ? " · "+tReason[item.reason_code] : ""),
           null,known && !up);
       });
+      $("#q-telemetry-egress-summary").textContent = egresses.length ? [
+        "Всего "+egresses.length, "Успешно "+egressCounts.up, "Ошибки "+egressCounts.down,
+        "Нет данных "+egressCounts.unknown, ...(egressCounts.stale ? ["Устарело "+egressCounts.stale] : [])
+      ].join(" · ") : "Нет подтверждённых наблюдений";
       $("#q-telemetry-egress-list").replaceChildren(...(egressItems.length ? egressItems :
         [tNode("small","Нет подтверждённых наблюдений выходов")]));
       const names = new Map(egresses.map(item=>[item.id,item.name || "Выход"]));
       const routes = Array.isArray(view?.routes) ? view.routes : [];
       $("#q-telemetry-routes").hidden = cap.route_selection?.supported !== true;
+      const routeCounts = {primary:0,fallback:0,no_egress:0,unknown:0,stale:0};
       const routeItems = routes.map(item => {
         const selected = names.get(item.selected_egress_id);
         const itemState = tRecordState(item,fresh,now);
         const known = itemState === "known";
+        const routeKind = known && item.fallback_state === "no_egress" ? "no_egress" :
+          known && selected && ["primary","fallback"].includes(item.fallback_state) ? item.fallback_state :
+          itemState === "stale" ? "stale" : "unknown";
+        routeCounts[routeKind]++;
         const selection = known && item.fallback_state === "no_egress" ? "Нет выбранного выхода" :
           known && selected && item.fallback_state === "primary" ? "Основной — "+selected :
           known && selected && item.fallback_state === "fallback" ? "Резерв — "+selected :
@@ -2056,6 +2067,11 @@
         return tItem(item.name || "Маршрут",selection,
           [order,reason,tTimestamp(item.observed_at)].filter(Boolean).join(" · "));
       });
+      $("#q-telemetry-route-summary").textContent = routes.length ? [
+        "Всего "+routes.length, "Основной "+routeCounts.primary, "Резерв "+routeCounts.fallback,
+        "Нет выхода "+routeCounts.no_egress, "Нет данных "+routeCounts.unknown,
+        ...(routeCounts.stale ? ["Устарело "+routeCounts.stale] : [])
+      ].join(" · ") : "Нет наблюдения селектора";
       $("#q-telemetry-route-list").replaceChildren(...(routeItems.length ? routeItems :
         [tNode("small","Нет наблюдения селектора")]));
       scheduleTelemetryExpiry(now,view);

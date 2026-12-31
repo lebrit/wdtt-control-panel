@@ -89,6 +89,33 @@ async function run(){
     assert.equal(await page.locator("#q-telemetry-scope").textContent(),"Ресурсы хоста");
     assert.deepEqual(await page.locator("#q-telemetry-resources b").allTextContents(),["25%","50%","75%"]);
     assert.equal(await page.locator("#q-telemetry-resources progress").count(),3);
+    const egressDetails=page.locator("#q-telemetry-egress"), routeDetails=page.locator("#q-telemetry-routes");
+    assert(!(await egressDetails.evaluate(e=>e.open)) && !(await routeDetails.evaluate(e=>e.open)));
+    assert(await page.locator("#q-telemetry-egress-list").isHidden());
+    assert(await page.locator("#q-telemetry-route-list").isHidden());
+    assert.equal(await page.textContent("#q-telemetry-egress-summary"),"Всего 3 · Успешно 1 · Ошибки 1 · Нет данных 1");
+    assert.equal(await page.textContent("#q-telemetry-route-summary"),"Всего 1 · Основной 0 · Резерв 1 · Нет выхода 0 · Нет данных 0");
+    for(const width of [1440,390]){
+      await page.setViewportSize({width,height:900});
+      const collapsedHeight=await egressDetails.evaluate(e=>e.getBoundingClientRect().height);
+      await egressDetails.locator("summary").click();
+      assert(await egressDetails.evaluate(e=>e.open));assert(await page.locator("#q-telemetry-egress-list").isVisible());
+      assert((await egressDetails.evaluate(e=>e.getBoundingClientRect().height))>collapsedHeight);
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+      await egressDetails.locator("summary").click();
+    }
+    await egressDetails.locator("summary").click();
+    const pollBefore=routes.filter(r=>r.path.includes("/attached/overview")).length;
+    await page.evaluate(()=>document.dispatchEvent(new Event("visibilitychange")));
+    await page.waitForFunction(()=>!document.querySelector("#q-refresh").disabled);
+    await page.waitForLoadState("networkidle");
+    assert(routes.filter(r=>r.path.includes("/attached/overview")).length>pollBefore);
+    assert(await egressDetails.evaluate(e=>e.open));assert(!(await routeDetails.evaluate(e=>e.open)));
+    await egressDetails.locator("summary").click();
+    await routeDetails.locator("summary").focus();
+    await page.keyboard.press("Enter");
+    assert(await routeDetails.evaluate(e=>e.open));assert(await page.locator("#q-telemetry-route-list").isVisible());
+    await routeDetails.locator("summary").click();
     const egress=await page.locator("#q-telemetry-egress-list").textContent();
     assert(egress.includes("34,5 мс") && egress.includes("Только соединитель") && egress.includes("Нет данных"));
     const route=await page.locator("#q-telemetry-route-list b").textContent();
@@ -133,6 +160,10 @@ async function run(){
     assert.equal(await page.locator("#q-telemetry-route-list b").textContent(),"Устарело");
     assert(!(await page.locator("#q-telemetry-egress-list").textContent()).includes("34,5 мс"));
     assert.equal(routes.length,deadlineRequests,"expiry must not wait for/prompt network polling");
+    assert((await page.textContent("#q-telemetry-egress-summary")).includes("Успешно 0"));
+    assert((await page.textContent("#q-telemetry-egress-summary")).includes("Ошибки 0"));
+    assert((await page.textContent("#q-telemetry-egress-summary")).includes("Устарело"));
+    assert(await page.locator("#q-telemetry-egress-list").isHidden());
 
     await service.command("stale");
     await page.click("#q-refresh");
@@ -160,7 +191,7 @@ async function run(){
     assert.equal(external.length,0);assert.equal(errors.length,0);
     await context.close();
     console.log(JSON.stringify({passed:true,stock_unchanged:true,real_wsgi_fixture:true,
-      viewports:[1440,390,360],host_metrics:true,selector_fallback:true,stale_nulls:true,local_deadline_without_poll:true,
+      viewports:[1440,390,360],disclosure_default_closed:true,disclosure_poll_preserved:true,summary_expiry:true,host_metrics:true,selector_fallback:true,stale_nulls:true,local_deadline_without_poll:true,
       native_failure_independent_poll:true,malformed_envelope_fail_closed:true,api_mutations:0,external_requests:0,page_errors:0}));
   }finally{if(service)await service.stop();await browser.close()}
 }

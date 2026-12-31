@@ -10,7 +10,7 @@
   <meta name="https-port" content="{{HTTPS_PORT}}">
   <meta name="panel-version" content="{{VERSION}}">
   <title>WDTT Control</title>
-  <link rel="stylesheet" href="{{BASE}}static/app.css?v={{VERSION}}-ui6">
+  <link rel="stylesheet" href="{{BASE}}static/app.css?v={{VERSION}}-ui6c">
 </head>
 <body class="login-body">
   <div id="toast" class="toast" role="status" hidden></div>
@@ -97,12 +97,14 @@
             <small id="q-telemetry-host-time"></small>
             <div id="q-telemetry-resources" class="q-t-grid"></div>
           </div>
-          <div id="q-telemetry-egress" hidden>
-            <h3>Диагностика выходов</h3><div id="q-telemetry-egress-list" class="q-t-list"></div>
-          </div>
-          <div id="q-telemetry-routes" hidden>
-            <h3>Наблюдаемый выбор маршрутов</h3><div id="q-telemetry-route-list" class="q-t-list"></div>
-          </div>
+          <details id="q-telemetry-egress" class="q-t-details" hidden>
+            <summary><span class="q-t-details-title">Диагностика выходов</span><span id="q-telemetry-egress-summary" class="q-t-summary"></span></summary>
+            <div id="q-telemetry-egress-list" class="q-t-list"></div>
+          </details>
+          <details id="q-telemetry-routes" class="q-t-details" hidden>
+            <summary><span class="q-t-details-title">Наблюдаемый выбор маршрутов</span><span id="q-telemetry-route-summary" class="q-t-summary"></span></summary>
+            <div id="q-telemetry-route-list" class="q-t-list"></div>
+          </details>
           <small>Только наблюдение. Не управляет маршрутами и не подтверждает здоровье туннеля qWDTT.</small>
         </section>
         <article class="q-card" id="q-routing-plan-card" hidden><button id="q-route-plan" type="button">Подготовить маршруты</button></article>
@@ -461,6 +463,6 @@
   </dialog>
 
   </template>
-  <script src="{{BASE}}static/app.js?v={{VERSION}}-ui6" defer></script>
+  <script src="{{BASE}}static/app.js?v={{VERSION}}-ui6c" defer></script>
 </body>
 </html>

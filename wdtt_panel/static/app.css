@@ -528,3 +528,11 @@ body.attached.light-theme .q-t-item .q-t-bad { color: #a4262c; }
 /* Attached route preview remains independent of telemetry and uses CSP-safe CSS. */
 #q-route-draft { width:100%; box-sizing:border-box; }
 #q-route-result { white-space:pre-wrap; overflow-wrap:anywhere; max-height:40vh; overflow:auto; }
+
+/* Native disclosure preserves the user's choice while telemetry list rows refresh. */
+.q-t-details { border:1px solid var(--line); border-radius:12px; margin:10px 0; background:var(--panel-2); min-width:0; }
+.q-t-details summary { cursor:pointer; padding:12px; color:var(--text); overflow-wrap:anywhere; }
+.q-t-details summary:focus-visible { outline:2px solid var(--aqua); outline-offset:2px; border-radius:10px; }
+.q-t-details-title { font-size:14px; font-weight:650; }
+.q-t-summary { display:block; font-size:12px; color:var(--muted); line-height:1.55; margin:4px 0 0 18px; }
+.q-t-details .q-t-list { padding:0 12px; margin:0 0 12px; }
