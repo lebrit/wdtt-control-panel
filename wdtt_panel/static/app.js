@@ -1846,6 +1846,127 @@
       return user.is_deactivated === false ? "Включён" : "Неизвестно";
     };
 
+    // Optional telemetry is a separate, read-only observation. Never infer
+    // qWDTT tunnel health from a connector probe or a selected route.
+    let telemetryEnabled = config.telemetry?.enabled === true;
+    let telemetryLoading = false, telemetryPaused = false, telemetryGeneration = 0;
+    const tState = {fresh:"Снимок получен", stale:"Снимок устарел", unavailable:"Нет локального снимка",
+      invalid:"Снимок отклонён", disabled:"Не включено"};
+    const tObservation = {known:"Есть наблюдение", partial:"Часть данных", unknown:"Нет данных", stale:"Устарело"};
+    const tReason = {normal:"Обычный выбор", health_failover:"По результату проверки", manual:"Выбран вручную",
+      no_healthy_egress:"Селектор не нашёл здоровый выход", timeout:"Истекло время проверки",
+      transport_error:"Ошибка транспорта", tls_error:"Ошибка TLS", auth_error:"Ошибка авторизации",
+      probe_failed:"Проверка не прошла", not_checked:"Не проверялось"};
+    const tNumber = new Intl.NumberFormat("ru-RU",{maximumFractionDigits:1});
+    const tTimestamp = n => Number.isSafeInteger(n) && n > 0 && n <= 253402300799 ?
+      new Date(n*1000).toLocaleString("ru-RU") : "нет времени наблюдения";
+    function tNode(tag, text, cls) {
+      const node = document.createElement(tag);
+      if (text != null) node.textContent = text;
+      if (cls) node.className = cls;
+      return node;
+    }
+    function tItem(title, value, note, progress = null, bad = false) {
+      const item = tNode("article",null,"q-t-item");
+      item.append(tNode("strong",title),tNode("b",value,bad ? "q-t-bad" : ""));
+      if (progress != null) {
+        const bar = tNode("progress");
+        bar.max = 100; bar.value = progress;
+        bar.setAttribute("aria-label",title);
+        item.append(bar);
+      }
+      item.append(tNode("small",note));
+      return item;
+    }
+    function tResource(title, metric, known) {
+      if (!known || !metric || !count(metric.total_bytes) || !count(metric.used_bytes) ||
+          metric.total_bytes <= 0 || metric.used_bytes > metric.total_bytes) {
+        return tItem(title,"Нет данных","Показатель не подтверждён");
+      }
+      const percent = 100 * metric.used_bytes / metric.total_bytes;
+      return tItem(title,tNumber.format(percent)+"%",volume(metric.used_bytes)+" / "+volume(metric.total_bytes),percent);
+    }
+    function renderTelemetry(data) {
+      const view = data?.schema_version === 1 && data.mode === "read_only" && data.system_actions === false &&
+        Object.hasOwn(tState,data.snapshot_state) ? data : null;
+      if (view?.snapshot_state === "disabled") telemetryEnabled = false;
+      const section = $("#q-telemetry"), placeholder = $("#q-network-placeholder");
+      section.hidden = !telemetryEnabled;
+      if (placeholder) {
+        placeholder.hidden = telemetryEnabled;
+        placeholder.parentElement.classList.toggle("q-grid--telemetry",telemetryEnabled);
+      }
+      if (!telemetryEnabled) return;
+      const fresh = view?.snapshot_state === "fresh";
+      $("#q-telemetry-state").textContent = view ? tState[view.snapshot_state] : "Нет данных";
+      $("#q-telemetry-time").textContent = view?.generated_at ?
+        "Снимок: "+tTimestamp(view.generated_at) : "Нет подтверждённого времени снимка";
+      const cap = view?.capabilities || config.telemetry?.capabilities || {};
+      const host = view?.host;
+      const hostSection = $("#q-telemetry-host");
+      hostSection.hidden = cap.host_metrics?.supported !== true;
+      if (!hostSection.hidden) {
+        const hostKnown = fresh && (host?.state === "known" || host?.state === "partial");
+        $("#q-telemetry-scope").textContent = host?.scope === "host" ? "Ресурсы хоста" :
+          host?.scope === "agent_environment" ? "Ресурсы среды агента" : "Ресурсы — область неизвестна";
+        $("#q-telemetry-host-time").textContent = (tObservation[host?.state] || "Нет данных") + " · " +
+          tTimestamp(host?.observed_at);
+        const cpu = host?.cpu_percent;
+        const cpuKnown = hostKnown && typeof cpu === "number" && Number.isFinite(cpu) && cpu >= 0 && cpu <= 100;
+        $("#q-telemetry-resources").replaceChildren(
+          tItem("CPU",cpuKnown ? tNumber.format(cpu)+"%" : "Нет данных",
+                cpuKnown ? "Загрузка за интервал измерения" : "Показатель не подтверждён",cpuKnown ? cpu : null),
+          tResource("RAM",host?.memory,hostKnown),
+          tResource(host?.disk_label ? "Диск — "+host.disk_label : "Диск",host?.disk,hostKnown));
+      }
+      const egresses = Array.isArray(view?.egresses) ? view.egresses : [];
+      const egressSection = $("#q-telemetry-egress");
+      egressSection.hidden = cap.egress_health?.supported !== true && cap.connector_health?.supported !== true;
+      const egressItems = egresses.map(item => {
+        const scope = item.probe_scope === "egress" ? "Проверка выхода" :
+          item.probe_scope === "connector" ? "Только соединитель" : "Область неизвестна";
+        const known = fresh && item.state === "known" && ["up","down"].includes(item.health);
+        const up = known && item.health === "up";
+        const latency = up && typeof item.latency_ms === "number" && Number.isFinite(item.latency_ms) &&
+          item.latency_ms >= 0 && item.latency_ms <= 60000 ? " · "+tNumber.format(item.latency_ms)+" мс" : "";
+        const health = known ? (up ? "Проверка успешна" : "Проверка не прошла") :
+          (item.state === "stale" ? "Устарело" : "Нет данных");
+        return tItem(item.name || "Выход",health+latency,
+          scope+" · "+tTimestamp(item.observed_at)+(known && !up && tReason[item.reason_code] ? " · "+tReason[item.reason_code] : ""),
+          null,known && !up);
+      });
+      $("#q-telemetry-egress-list").replaceChildren(...(egressItems.length ? egressItems :
+        [tNode("small","Нет подтверждённых наблюдений выходов")]));
+      const names = new Map(egresses.map(item=>[item.id,item.name || "Выход"]));
+      const routes = Array.isArray(view?.routes) ? view.routes : [];
+      $("#q-telemetry-routes").hidden = cap.route_selection?.supported !== true;
+      const routeItems = routes.map(item => {
+        const selected = names.get(item.selected_egress_id);
+        const known = fresh && item.state === "known";
+        const selection = known && item.fallback_state === "no_egress" ? "Нет выбранного выхода" :
+          known && selected && item.fallback_state === "primary" ? "Основной — "+selected :
+          known && selected && item.fallback_state === "fallback" ? "Резерв — "+selected :
+          item.state === "stale" ? "Устарело" : "Нет данных";
+        const order = Array.isArray(item.egress_order) ? item.egress_order.map(id=>names.get(id)||"Выход").join(" → ") : "";
+        const reason = known ? tReason[item.reason_code] : "";
+        return tItem(item.name || "Маршрут",selection,
+          [order,reason,tTimestamp(item.observed_at)].filter(Boolean).join(" · "));
+      });
+      $("#q-telemetry-route-list").replaceChildren(...(routeItems.length ? routeItems :
+        [tNode("small","Нет наблюдения селектора")]));
+    }
+    async function refreshTelemetry() {
+      if (!telemetryEnabled || telemetryLoading || telemetryPaused || $("#q-refresh").disabled) return;
+      telemetryLoading = true;
+      const request = ++telemetryGeneration;
+      try {
+        const view = await attachedRequest("telemetry");
+        if (request === telemetryGeneration) renderTelemetry(view);
+      } catch (_) {
+        if (request === telemetryGeneration) { telemetryPaused = true; renderTelemetry(null); }
+      } finally { telemetryLoading = false; }
+    }
+
     function chart() {
       const items = users.filter(user => total(user) !== null).sort((a,b) => total(b)-total(a));
       const max = items.length ? Math.max(1, total(items[0])) : 1;
@@ -1993,8 +2114,13 @@
     async function refresh(manual = false) {
       if (modal.open || saving || $("#q-refresh").disabled || (paused && !manual)) return;
       $("#q-refresh").disabled = true;
+      if (manual) telemetryPaused = false;
+      ++telemetryGeneration; // supersede any older independent snapshot read
+      let receivedOverview = false;
       try {
         const overview = await attachedRequest("overview");
+        receivedOverview = true;
+        renderTelemetry(overview.telemetry);
         if (overview.admin_api_reachable !== true) {
           pause(connectionError(overview.admin_api_error_code),
             overview.admin_api_reachable === false ? "API недоступен" : "Нет данных");
@@ -2025,6 +2151,7 @@
         chart();
         list();
       } catch (error) {
+        if (!receivedOverview) renderTelemetry(null);
         pause(connectionError(error.code));
       } finally { $("#q-refresh").disabled = false; }
     }
@@ -2338,11 +2465,12 @@ ${names.join(", ")}`)) return;
     window.addEventListener("hashchange", route);
     document.addEventListener("visibilitychange", () => {
       if (document.hidden && modal.open && !content.querySelector("form")) close();
-      if (!document.hidden) refresh();
+      if (!document.hidden) { if (paused || modal.open || saving) refreshTelemetry(); else refresh(); }
     });
     route();
+    renderTelemetry(null);
     refresh();
-    setInterval(() => { if (!document.hidden) refresh(); }, 30000);
+    setInterval(() => { if (!document.hidden) { if (paused || modal.open || saving) refreshTelemetry(); else refresh(); } }, 30000);
   }
 
   async function start() {

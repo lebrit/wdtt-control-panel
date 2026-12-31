@@ -16,7 +16,9 @@ from wdtt_panel.telemetry import read_telemetry
 result = read_telemetry(operator_config.get("telemetry"))
 ```
 
-`operator_config` — только уже проверенная локальная конфигурация сервиса, не JSON запроса пользователя. По умолчанию выключено, файл даже не читается. Рекомендуемый отдельный GET `/api/telemetry` и `/api/v1/telemetry` с действующей аутентификацией и no-store; интеграция этих endpoint находится вне модуля. Не передавать публично путь файла/UID, не позволять выбирать файл или URL через Web/API, не создавать POST для этого канала. Не возвращать сырой snapshot.
+`operator_config` — только уже проверенная локальная конфигурация сервиса, не JSON запроса пользователя. По умолчанию выключено, файл даже не читается. В attached-режиме реализованы авторизованные GET `/api/attached/telemetry` и `/api/v1/attached/telemetry` с no-store. POST недоступен. Секции без opt-in сохраняют прежние overview/capabilities и условную схему, а новый endpoint возвращает disabled. Публичный GET info при opt-in сообщает только имя доступного endpoint, не читает файл и не раскрывает наблюдения или имена маршрутов. Не передавать публично путь файла/UID, не позволять выбирать файл или URL через Web/API, не создавать POST для этого канала. Не возвращать сырой snapshot.
+
+В авторизованном attached/overview при opt-in появляется дополнительное поле `telemetry` с полным результатом; attached/capabilities содержит сводку без названий выходов/маршрутов. Старые поля не заменяются новым форматом: host_metrics и флаги host/metrics_available появляются только при свежих фактических scope=host наблюдениях (не agent_environment); tunnel_health остаётся null, route_health и relay_health остаются false, так как наблюдения не доказывают здоровье туннеля. Для прежних Android-клиентов без поддержки telemetry это совместимое опциональное расширение. UI отдельно показывает статус и время снимка, CPU/RAM/диск и наблюдения выходов/селектора; если native admin недоступен, локальная телеметрия может продолжить обновляться без native запросов.
 
 Результат всегда schema_version=1, mode=read_only, system_actions=false:
 
@@ -95,7 +97,9 @@ Collector пишет новый snapshot атомарно с fsync/replace, не
 ## Тестирование
 
 ```
-python3 -B -m unittest discover -s tests -p test_telemetry.py -v
+python3 -B -m unittest discover -s tests -p 'test_telemetry*.py' -v
 ```
 
 Локальные unit/mock проверки изолируют сетевые и subprocess calls, проверяют данные/age, корректность CPU delta и RAM, атомарность, запрет URL/секретных полей/дубликатов, symlink, отсутствие выдуманной маршрутизации, сохранение исходных timestamps. POSIX проверки UID/mode/FIFO требуют Linux; отдельно проверить supervisor, реальную egress пробу и production route selection после разрешения. Модуль не доказывает работоспособность конкретного VPS.
+
+Локальный browser smoke использует настоящий WSGI auth и синтетический native boundary, не VPS: `node tests/telemetry_browser.cjs`. Требуются локальный playwright/playwright-core и Chromium; при отсутствии bundled браузера задать WDTT_BROWSER_PATH и WDTT_PLAYWRIGHT_MODULE на локальные пути. Проверяются stock UI, 1440/390/360, измеренные значения, stale/null, независимое обновление при native auth failure и отсутствие мутаций/внешних запросов.

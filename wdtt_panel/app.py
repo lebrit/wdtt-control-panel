@@ -67,7 +67,8 @@ class Panel:
         if "attached_admin" in self.config and self.mode != "attached":
             raise RuntimeError("attached_admin requires explicit attached deployment mode")
         self.attached = (
-            AttachedAdmin(self.config.get("attached_admin"), self.config["session_secret"])
+            AttachedAdmin(self.config.get("attached_admin"), self.config["session_secret"],
+                          telemetry_config=self.config.get("telemetry"))
             if self.mode == "attached" else None
         )
         self.base = "/" + str(self.config["base_path"]).strip("/") + "/"
@@ -278,6 +279,9 @@ class Panel:
                 "attached.users.deactivate", "attached.users.delete", "attached.users.unbind-device",
                 "attached.users.profile",
             ]
+            if self.attached.telemetry_enabled:
+                # Endpoint availability only: no private data/public labels.
+                result["capabilities"].append("attached.telemetry")
         return result
 
     def api_v1_login(self, environ: dict[str, Any], start_response: Any) -> Iterable[bytes]:

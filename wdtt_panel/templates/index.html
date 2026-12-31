@@ -73,7 +73,7 @@
             <div id="q-chart"></div>
             <small id="q-chart-note"></small>
           </article>
-          <article class="q-card q-network">
+          <article class="q-card q-network" id="q-network-placeholder">
             <div class="q-between"><h2>Схема сети</h2><span class="q-tag">Иллюстрация</span></div>
             <div class="q-map" aria-label="Условная схема возможных маршрутов; фактические маршруты не определяются">
               <span><i class="q-map-origin"></i>Вход</span>
@@ -87,6 +87,24 @@
             <small>Нагрузка сервера, скорость и квоты недоступны.</small>
           </article>
         </div>
+        <section id="q-telemetry" class="q-card q-telemetry" aria-label="Телеметрия" hidden>
+          <div class="q-between q-t-header">
+            <h2>Телеметрия и выходы</h2><span id="q-telemetry-state" class="q-tag">Нет данных</span>
+          </div>
+          <p id="q-telemetry-time" class="q-t-note"></p>
+          <div id="q-telemetry-host" hidden>
+            <h3 id="q-telemetry-scope">Ресурсы</h3>
+            <small id="q-telemetry-host-time"></small>
+            <div id="q-telemetry-resources" class="q-t-grid"></div>
+          </div>
+          <div id="q-telemetry-egress" hidden>
+            <h3>Диагностика выходов</h3><div id="q-telemetry-egress-list" class="q-t-list"></div>
+          </div>
+          <div id="q-telemetry-routes" hidden>
+            <h3>Наблюдаемый выбор маршрутов</h3><div id="q-telemetry-route-list" class="q-t-list"></div>
+          </div>
+          <small>Только наблюдение. Не управляет маршрутами и не подтверждает здоровье туннеля qWDTT.</small>
+        </section>
       </section>
       <section class="q-card q-directory" aria-label="Список пользователей">
         <div class="q-between" id="q-preview"><h2>Пользователи</h2><a href="#users">Все пользователи →</a></div>

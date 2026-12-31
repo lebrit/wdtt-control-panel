@@ -505,3 +505,19 @@ body.attached.light-theme {
   .q-row button { padding: 0 8px; }
   .q-row { grid-template-columns: minmax(0, 1fr) auto; }
 }
+
+/* Optional strictly read-only telemetry; scoped to attached dashboard. */
+.attached .q-grid.q-grid--telemetry { grid-template-columns: minmax(0, 1fr); }
+.q-telemetry { margin-bottom: var(--gap); }
+.q-telemetry h3 { margin: 18px 0 10px; font-size: 15px; font-weight: 650; color: var(--text); }
+.q-telemetry .q-t-header { flex-wrap: wrap; }
+.q-t-note { color: var(--muted); font-size: 13px; margin: 9px 0 14px; }
+.q-t-grid, .q-t-list { display: grid; gap: 10px; margin: 12px 0 18px; min-width: 0; }
+.q-t-grid { grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); }
+.q-t-list { grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr)); }
+.q-t-item { display: grid; min-width: 0; gap: 6px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel-2); overflow-wrap: anywhere; }
+.q-t-item strong { font-size: 14px; color: var(--text); }
+.q-t-item b { font-size: 17px; font-weight: 650; color: var(--text); }
+.q-t-item progress { width: 100%; height: 8px; accent-color: var(--aqua); }
+.q-t-item .q-t-bad { color: #e99898; }
+body.attached.light-theme .q-t-item .q-t-bad { color: #a4262c; }

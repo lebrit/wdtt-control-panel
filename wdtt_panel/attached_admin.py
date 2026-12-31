@@ -21,6 +21,7 @@ from typing import Any
 from urllib.parse import urlencode, urlsplit
 
 from .core import normalize_hashes, normalize_user_label, validate_ports, ValidationError
+from .telemetry import TelemetryView, read_telemetry
 
 MAX_RESPONSE = 1024 * 1024
 MAX_INPUT = 16 * 1024
@@ -30,7 +31,7 @@ HEX64 = re.compile(r"[0-9a-f]{64}")
 TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/=-]{16,4096}")
 MAX_INT = (1 << 63) - 1
 ROUTES = {
-    "capabilities": "GET", "overview": "GET", "users": "GET",
+    "capabilities": "GET", "overview": "GET", "users": "GET", "telemetry": "GET",
     "users/create": "POST", "users/update": "POST",
     "users/deactivate": "POST", "users/activate": "POST",
     "users/delete": "POST", "users/unbind-device": "POST", "users/profile": "POST",
@@ -305,8 +306,12 @@ class NativeAdminClient:
 
 
 class AttachedAdmin:
-    def __init__(self, config: dict[str, Any], session_secret: str) -> None:
+    def __init__(self, config: dict[str, Any], session_secret: str,
+                 telemetry_config: dict[str, Any] | None = None) -> None:
         self.native = NativeAdminClient(config)
+        # Separate operator-owned configuration. No request parameter or
+        # native qWDTT response may set the telemetry source.
+        self.telemetry_config = telemetry_config if isinstance(telemetry_config, dict) and telemetry_config.get("enabled") is True else None
         _, dtls_port, self.peer = _host_port(config.get("peer"), https=False)
         self.external_ports: dict[str, int | None] = {}
         for field in ("raw_port", "direct_port"):
@@ -321,8 +326,26 @@ class AttachedAdmin:
             raise config_error()
         self._id_key = session_secret.encode("utf-8")
 
-    def capabilities(self) -> dict[str, Any]:
-        return {
+    @property
+    def telemetry_enabled(self) -> bool:
+        return self.telemetry_config is not None
+
+    def telemetry_view(self) -> TelemetryView:
+        # Never pass HTTP payloads here. Missing/invalid/stale local
+        # observations are returned as unknown by the adapter.
+        return read_telemetry(self.telemetry_config)
+
+    @staticmethod
+    def _confirmed_host(view: TelemetryView | None) -> bool:
+        # The historical host field must not mislabel a container/agent
+        # environment as the physical server.
+        return bool(view and view["snapshot_state"] == "fresh" and
+                    view["host"]["scope"] == "host" and view["host"]["state"] in ("known", "partial"))
+
+    def capabilities(self, *, telemetry: TelemetryView | None = None) -> dict[str, Any]:
+        # Public info calls without telemetry: do not read or disclose an
+        # optional private snapshot before panel authentication.
+        result = {
             "mode": "attached",
             "capabilities": {
                 "users": {"list": True, "create": True, "update": True, "activate": True,
@@ -336,6 +359,19 @@ class AttachedAdmin:
             "limit_source": LIMIT_SOURCE,
             "native_get_may_cleanup_expired": True,
         }
+        if telemetry is not None:
+            available = self._confirmed_host(telemetry)
+            result["capabilities"]["metrics"]["host"] = available
+            result["metrics_available"] = available
+            result["telemetry"] = {
+                "enabled": True, "schema_version": telemetry["schema_version"],
+                "snapshot_state": telemetry["snapshot_state"],
+                "generated_at": telemetry["generated_at"],
+                "capabilities": telemetry["capabilities"],
+            }
+            # Do NOT infer native tunnel/relay health from local connector
+            # or egress observations. Those live only in the new contract.
+        return result
 
     def _user_id(self, password: str) -> str:
         return hmac.new(self._id_key, b"wdtt-attached-user-v1\0" + password.encode(), hashlib.sha256).hexdigest()
@@ -427,10 +463,16 @@ class AttachedAdmin:
         return {"mode": "attached", "users": views, "password_limit": PASSWORD_LIMIT, "limit_source": LIMIT_SOURCE}
 
     def overview(self) -> dict[str, Any]:
-        cap = self.capabilities()
+        telemetry = self.telemetry_view() if self.telemetry_enabled else None
+        cap = self.capabilities(telemetry=telemetry)
         result = {**cap, "deployment": {k: cap[k] for k in ("mode", "capabilities", "metrics_available")},
                   "admin_api_reachable": False, "users": None, "devices": None, "active_devices": None,
                   "stats": None, "host_metrics": None, "tunnel_health": None, "quota": None}
+        if telemetry is not None:
+            result["deployment"]["telemetry"] = cap["telemetry"]
+            result["telemetry"] = telemetry
+            if self._confirmed_host(telemetry):
+                result["host_metrics"] = telemetry["host"]
         try:
             users = self.list_users()["users"]
         except AttachedError as exc:
@@ -478,7 +520,9 @@ class AttachedAdmin:
         if expected != method:
             raise AttachedError(405, "method_not_allowed", f"Use {expected}")
         if route == "capabilities":
-            return self.capabilities()
+            return self.capabilities(telemetry=self.telemetry_view() if self.telemetry_enabled else None)
+        if route == "telemetry":
+            return self.telemetry_view()
         if route == "overview":
             return self.overview()
         if route == "users":
