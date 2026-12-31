@@ -64,6 +64,8 @@ class Panel:
         self.mode = self.config.get("mode", "legacy")
         if self.mode not in ("legacy", "attached"):
             raise RuntimeError("Unknown panel deployment mode")
+        if "attached_admin" in self.config and self.mode != "attached":
+            raise RuntimeError("attached_admin requires explicit attached deployment mode")
         self.attached = (
             AttachedAdmin(self.config.get("attached_admin"), self.config["session_secret"])
             if self.mode == "attached" else None

@@ -46,6 +46,7 @@ class ManagedSetup(unittest.TestCase):
             ("default", "unspecified"), ("version", True), ("mode", "legacy"),
             ("extra", "shell command"), ("default", 1),
             ("egress", [{"name": "direct", "kind": "http", "port": 18000}]),
+            ("egress", [{"name": "inbound", "kind": "http", "port": 18000}]),
             ("egress", [{"name": "a", "kind": "socks", "port": 17890}]),
             ("egress", [{"name": "a", "kind": "socks", "port": 1080, "host": "0.0.0.0"}]),
             ("egress", [{"name": "a", "kind": "wireguard", "port": 1080}]),
@@ -89,6 +90,14 @@ class ManagedSetup(unittest.TestCase):
     def test_private_permissions_and_symlink(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
+            nested = m.secure_dir(root / "first" / "second", create=True)
+            self.assertEqual(nested.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(nested.parent.stat().st_mode & 0o777, 0o700)
+            dangling = root / "dangling"
+            dangling.symlink_to(root / "missing", target_is_directory=True)
+            with self.assertRaises(m.PlanError):
+                m.secure_dir(dangling / "child", create=True)
+            self.assertFalse((root / "missing").exists())
             root.chmod(0o755)
             with self.assertRaises(m.PlanError):
                 m.secure_dir(root)
@@ -104,6 +113,32 @@ class ManagedSetup(unittest.TestCase):
             path.write_text('{"mode":"standalone","mode":"attached"}', encoding="utf-8")
             with self.assertRaises(m.PlanError):
                 m.read_json(path)
+
+    def test_bad_ancestor_rejected_without_creating_child(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            actual = root / "actual"
+            actual.mkdir()
+            alias = root / "alias"
+            if os.name == "nt":
+                result = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(alias), str(actual)],
+                                        capture_output=True, timeout=10)
+                if result.returncode:
+                    self.skipTest("Junction creation unavailable")
+            else:
+                alias.symlink_to(actual, target_is_directory=True)
+            try:
+                with self.assertRaises(m.PlanError):
+                    m.secure_dir(alias / "child" / "nested", create=True)
+                self.assertFalse((actual / "child").exists())
+            finally:
+                if os.name == "nt":
+                    alias.rmdir()
+                else:
+                    alias.unlink()
+            with self.assertRaises(m.PlanError):
+                m.secure_dir(root / "actual" / ".." / "other", create=True)
+            self.assertFalse((root / "other").exists())
 
     def test_probe_warp_requires_documented_proxy_mode_and_trace(self):
         with patch.object(m, "run_command") as runner:

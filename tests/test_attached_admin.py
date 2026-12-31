@@ -453,6 +453,17 @@ class AttachedTests(unittest.TestCase):
     def test_attached_routes_are_opt_in(self):
         config = json.loads(self.config.read_text(encoding="utf-8"))
         config.pop("mode")
+        # A misconfigured attached installation must not silently enable root helper routes.
+        for mode in (None, "legacy"):
+            broken = dict(config)
+            if mode:
+                broken["mode"] = mode
+            self.config.write_text(json.dumps(broken), encoding="utf-8")
+            with mock.patch.object(app.Panel, "init_state") as init_state:
+                with self.assertRaisesRegex(RuntimeError, "explicit attached deployment mode"):
+                    app.Panel()
+                init_state.assert_not_called()
+        config.pop("attached_admin")
         self.config.write_text(json.dumps(config), encoding="utf-8")
         self.panel = app.Panel()
         status, body = self.request("attached/capabilities")

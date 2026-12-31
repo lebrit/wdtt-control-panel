@@ -89,7 +89,7 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
     for item in sequence(raw["egress"], 16, "egress"):
         item = strict_object(item, {"name", "kind", "port"}, {"name", "kind", "port"})
         name, kind, number = label(item["name"]), item["kind"], port(item["port"])
-        if name in names or number in ports:
+        if name in names or name == "inbound" or number in ports:
             raise PlanError("Duplicate/reserved route name or port")
         if kind not in ("socks", "http", "warp"):
             raise PlanError("Egress kind must be socks, http or warp")
@@ -172,14 +172,58 @@ def read_json(path: Path, limit=MAX_INPUT):
         raise PlanError("Cannot read valid JSON") from exc
 
 
+def _canonical_directory_path(root):
+    # Check every existing prefix: even a dangling link or a Windows junction
+    # must fail before any directory is created.
+    try:
+        if any(part.is_symlink() or part.resolve() != part for part in (root, *root.parents)):
+            raise PlanError("Use a real private state directory, not a symlink")
+    except (OSError, RuntimeError) as exc:
+        raise PlanError("Use a real private state directory, not a symlink") from exc
+
+
+def _mkdir_private(root):
+    if os.name == "posix":
+        # Open each component relative to its verified parent. Never follow a
+        # symlink inserted between preflight and mkdir. Intermediate directories
+        # are private too; this is intentionally owner-run only.
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        fd = os.open(root.anchor, flags)
+        try:
+            for name in root.parts[1:]:
+                try:
+                    child = os.open(name, flags, dir_fd=fd)
+                except FileNotFoundError:
+                    try:
+                        os.mkdir(name, mode=0o700, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                    child = os.open(name, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+        except OSError as exc:
+            raise PlanError("Cannot create a real private state directory") from exc
+        finally:
+            os.close(fd)
+    else:
+        # Windows is plan/test-only. Revalidate each component immediately
+        # before and after creating it instead of recursively following junctions.
+        for part in reversed((root, *root.parents)):
+            _canonical_directory_path(part)
+            if not part.exists():
+                part.mkdir(mode=0o700, exist_ok=True)
+            _canonical_directory_path(part)
+
+
 def secure_dir(root, create=False):
-    # State directory is owner-selected, not remotely exposed. Refuse symlinks,
-    # non-owner or group/other access before any writes. Windows is plan/test-only
-    # for runtime; POSIX permissions are checked on actual deployment.
+    # Refuse noncanonical paths before writing. Recheck after creation; owner-only
+    # state is required on Linux.
     root = Path(root).expanduser().absolute()
+    _canonical_directory_path(root)
     if create and not root.exists():
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if not root.is_dir() or root.is_symlink() or root.resolve() != root:
+        _mkdir_private(root)
+    _canonical_directory_path(root)
+    if not root.is_dir():
         raise PlanError("Use a real private state directory, not a symlink")
     s = root.stat()
     if os.name == "posix" and (s.st_uid != os.getuid() or stat.S_IMODE(s.st_mode) & 0o077):
