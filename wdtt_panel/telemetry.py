@@ -169,12 +169,15 @@ def safe_label(value: Any) -> str:
 def path_value(value: Any) -> Path:
     if not isinstance(value, str) or len(value) > 1024 or "\x00" in value:
         fail("invalid_config")
-    # No UNC/network share or Windows device namespace. Paths are local
-    # operator-owned filesystem paths, never user- or URL-derived.
-    if value.startswith(("\\\\", "//")):
+    # Normalize mixed separators before rejecting UNC/network shares and
+    # device namespaces, including Windows alternate slash spellings.
+    normalized = value.replace("\\", "/")
+    if normalized.startswith("//"):
         fail("invalid_config")
     path = Path(value)
     if not path.is_absolute() or ".." in path.parts:
+        fail("invalid_config")
+    if os.name == "nt" and re.fullmatch(r"[A-Za-z]:", path.drive) is None:
         fail("invalid_config")
     return path
 
@@ -311,32 +314,106 @@ def _secure_parent_fd(path: Path, expected_uid: int | None) -> int:
             os.close(fd)
 
 
+def _read_regular_fd(fd: int, expected_uid: int | None) -> bytes:
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        _regular_stat(info, expected_uid)
+        if not 0 < info.st_size <= MAX_SNAPSHOT_BYTES:
+            fail()
+        return stream.read(MAX_SNAPSHOT_BYTES + 1)
+
+
+def _windows_local_bytes(path: Path) -> bytes:
+    """Open each local ancestor without following reparse points.
+
+    Keep native handles with read-only sharing (no write/delete sharing)
+    until the leaf is read. This blocks replacement of inspected folders
+    and rejects junctions before descending, unlike Path.resolve().
+    """
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+    k.GetDriveTypeW.restype = wintypes.UINT
+    # Fixed, removable or RAM local drive only. Remote/missing drives
+    # never reach CreateFileW; no network-share traversal.
+    if k.GetDriveTypeW(path.anchor) not in (2, 3, 6):
+        fail("unavailable")
+    k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                             wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    k.CreateFileW.restype = wintypes.HANDLE
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    k.CloseHandle.restype = wintypes.BOOL
+    k.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                               wintypes.LPVOID, wintypes.DWORD]
+    k.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    k.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    k.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+
+    class TagInfo(ctypes.Structure):
+        _fields_ = [("FileAttributes", wintypes.DWORD), ("ReparseTag", wintypes.DWORD)]
+
+    invalid = ctypes.c_void_p(-1).value
+    handles: list[int] = []
+
+    def open_checked(target: Path, directory: bool) -> int:
+        # FILE_READ_ATTRIBUTES or GENERIC_READ; FILE_SHARE_READ only.
+        # OPEN_EXISTING + OPEN_REPARSE_POINT; directories need BACKUP_SEMANTICS.
+        flags = 0x00200000 | (0x02000000 if directory else 0)
+        handle = k.CreateFileW(str(target), 0x80 if directory else 0x80000000,
+                               1, None, 3, flags, None)
+        if handle is None or handle == invalid:
+            fail("unavailable")
+        handles.append(handle)
+        info = TagInfo()
+        if not k.GetFileInformationByHandleEx(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            fail("unavailable")
+        if info.FileAttributes & 0x400 or bool(info.FileAttributes & 0x10) != directory:
+            fail("unavailable")
+        # Confirm opened object matches requested canonical DOS path.
+        # GetFinalPathName may prefix local paths with extended syntax.
+        name = ctypes.create_unicode_buffer(32768)
+        size = k.GetFinalPathNameByHandleW(handle, name, len(name), 0)
+        if not 0 < size < len(name):
+            fail("unavailable")
+        actual = name.value.replace("\\", "/")
+        if actual.startswith("//?/"):
+            actual = actual[4:]
+        if actual.startswith("//") or os.path.normcase(os.path.normpath(actual)) != os.path.normcase(os.path.normpath(str(target))):
+            fail("unavailable")
+        return handle
+
+    try:
+        current = Path(path.anchor)
+        open_checked(current, True)
+        for part in path.parts[1:-1]:
+            current /= part
+            open_checked(current, True)
+        leaf = open_checked(path, False)
+        # open_osfhandle transfers native ownership to the file descriptor.
+        fd = msvcrt.open_osfhandle(leaf, os.O_RDONLY | os.O_BINARY)
+        handles.pop()
+        return _read_regular_fd(fd, None)
+    finally:
+        for handle in reversed(handles):
+            k.CloseHandle(handle)
+
+
 def _read_local_bytes(path: Path, expected_uid: int | None = None) -> bytes:
-    """Bounded local regular-file read; POSIX path-descriptor trust chain."""
+    """Bounded local regular-file read with non-following parent traversal."""
     path_value(str(path))
     parent_fd = None
     try:
-        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-        if os.name == "posix":
-            parent_fd = _secure_parent_fd(path, expected_uid)
-            fd = os.open(path.name, flags, dir_fd=parent_fd)
-        else:
-            # Windows local-only operator ACLs are required; reject UNC,
-            # symlink/reparse leaf and validate the opened file identity.
-            before = path.lstat()
-            _regular_stat(before, expected_uid)
-            if getattr(before, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
-                fail("unavailable")
-            fd = os.open(path, flags)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            _regular_stat(info, expected_uid)
-            if os.name != "posix" and (info.st_ino, info.st_dev) != (before.st_ino, before.st_dev):
-                fail("unavailable")
-            if not 0 < info.st_size <= MAX_SNAPSHOT_BYTES:
-                fail()
-            raw = stream.read(MAX_SNAPSHOT_BYTES + 1)
-        return raw
+        if os.name == "nt":
+            return _windows_local_bytes(path)
+        if os.name != "posix":
+            fail("unavailable")
+        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+        parent_fd = _secure_parent_fd(path, expected_uid)
+        fd = os.open(path.name, flags, dir_fd=parent_fd)
+        return _read_regular_fd(fd, expected_uid)
     except OSError:
         fail("unavailable")
     finally:

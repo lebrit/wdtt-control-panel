@@ -4,6 +4,7 @@ import copy
 import json
 import os
 import socket
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -226,6 +227,38 @@ class AdapterTests(unittest.TestCase):
         later=self.view(data,cfg,now=NOW+4)
         self.assertEqual(later["snapshot_state"],"stale")
         self.assertIsNone(later["host"]["cpu_percent"])
+
+    def test_mixed_separator_unc_and_device_paths_rejected_before_io(self):
+        for value in (r"\/example.invalid/share/snapshot.json",r"/\example.invalid/share/snapshot.json",
+                      r"\/?/C:/example/snapshot.json",r"/\?/C:/example/snapshot.json"):
+            with mock.patch.object(tm,"read_local_snapshot",side_effect=AssertionError("network-like input read")):
+                self.assertEqual(tm.read_telemetry({**self.cfg,"snapshot_path":value},now=NOW)["snapshot_state"],"invalid")
+
+    @unittest.skipUnless(os.name=="nt","Windows directory reparse")
+    def test_windows_ancestor_directory_symlink_rejected(self):
+        folder=self.root/"destination"; folder.mkdir()
+        (folder/"snapshot.json").write_text(json.dumps(self.sample),encoding="utf-8")
+        link=self.root/"link"
+        try: link.symlink_to(folder,target_is_directory=True)
+        except OSError: self.skipTest("directory symlink unavailable")
+        self.assertEqual(tm.read_telemetry({**self.cfg,"snapshot_path":str(link/"snapshot.json")},now=NOW)["snapshot_state"],"unavailable")
+
+    @unittest.skipUnless(os.name=="nt" and os.environ.get("WDTT_WINDOWS_JUNCTION_TEST")=="1",
+                         "explicit Windows local junction fixture opt-in")
+    def test_windows_actual_local_junction_rejected(self):
+        folder=self.root/"junction-target"; folder.mkdir()
+        (folder/"snapshot.json").write_text(json.dumps(self.sample),encoding="utf-8")
+        link=self.root/"junction"
+        result=subprocess.run(["cmd.exe","/d","/c","mklink","/J",str(link),str(folder)],
+                              capture_output=True,timeout=10)
+        if result.returncode!=0: self.skipTest("local junction creation unavailable")
+        try:
+            self.assertTrue(link.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            self.assertEqual(tm.read_telemetry({**self.cfg,"snapshot_path":str(link/"snapshot.json")},now=NOW)["snapshot_state"],"unavailable")
+            self.assertTrue((folder/"snapshot.json").is_file())
+        finally:
+            # Remove only the local test junction itself; never recurse into it.
+            link.rmdir()
 
     @unittest.skipUnless(os.name=="posix", "POSIX protected parent and UID")
     def test_uid_required_shared_parent_and_symlink_path_rejected(self):
