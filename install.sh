@@ -892,6 +892,14 @@ write_xray_services() {
   systemctl disable --now "$LEGACY_CASCADE_SERVICE" wdtt-panel-geofiles-update.timer wdtt-panel-geofiles-update.service 2>/dev/null || true
   rm -f "/etc/systemd/system/$LEGACY_CASCADE_SERVICE"
   install -d -m 0700 "$XRAY_ASSETS"
+  local geo_recovery_hook=""
+  if [[ "${WDTT_SAFE_GEO_RECOVERY:-0}" = "1" ]]; then
+    install -m 0600 /dev/null "$PRIVATE_STATE_DIR/geo-recovery-enabled"
+  fi
+  if [[ -f "$PRIVATE_STATE_DIR/geo-recovery-enabled" ]]; then
+    geo_recovery_hook="WorkingDirectory=$INSTALL_DIR
+ExecStartPre=/usr/bin/python3 -m wdtt_panel.admin --recover-geofiles"
+  fi
   cat > /etc/systemd/system/wdtt-xray-vless-firewall.service <<EOF
 [Unit]
 Description=Restore WDTT Panel VLESS firewall rule
@@ -916,6 +924,7 @@ ConditionPathExists=$XRAY_CONFIG
 Type=simple
 User=root
 Environment=XRAY_LOCATION_ASSET=$XRAY_ASSETS
+$geo_recovery_hook
 ExecStartPre=/usr/local/bin/xray run -test -c $XRAY_CONFIG
 ExecStart=/usr/local/bin/xray run -c $XRAY_CONFIG
 Restart=on-failure

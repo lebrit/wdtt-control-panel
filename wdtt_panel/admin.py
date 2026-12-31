@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import binascii
 import configparser
+from contextlib import contextmanager
 import errno
 import ipaddress
 import hashlib
@@ -13,6 +14,7 @@ import shlex
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2719,6 +2721,7 @@ def normalize_xray_geofiles(value: Any) -> list[dict[str, Any]]:
                 "update_interval": str(raw.get("update_interval") or "1d"),
                 "updated_at": int(raw.get("updated_at") or 0),
                 "sha256": str(raw.get("sha256") or "") if re.fullmatch(r"[0-9a-f]{64}", str(raw.get("sha256") or "")) else "",
+                "revision": str(raw.get("revision") or "") if re.fullmatch(r"[0-9a-f]{40}", str(raw.get("revision") or "")) else "",
             }
         )
     return result
@@ -3352,6 +3355,8 @@ def route_preview_data(payload: dict[str, Any]) -> tuple[dict, dict, dict, dict]
         raise ValidationError("Route editor accepts only ordered friendly rules")
     if XRAY_SERVICE != "wdtt-xray.service":
         raise ValidationError("Route editing requires the dedicated WDTT Xray service")
+    if any(path.absolute().resolve() != path.absolute() or path.is_symlink() for path in (XRAY_CONFIG, XRAY_SETTINGS)):
+        raise ValidationError("Dedicated Xray config paths must not be symlinks")
     previous = load_xray_settings()
     if previous["mode"] != "managed" or not XRAY_SETTINGS.is_file() or not XRAY_CONFIG.is_file():
         raise ValidationError("Save the standalone Managed Xray configuration before editing routes")
@@ -3403,9 +3408,9 @@ def xray_route_apply(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValidationError("Xray rejected the routing candidate; previous configuration kept") from exc
     old_config = build_effective_xray_config(previous, load_xray_cascade_settings())
     backup_path = XRAY_SETTINGS.with_name("xray-route-previous.json")
-    save_private_json(backup_path, {"friendly_rules": previous["friendly_rules"]})
     try:
         persist_xray_configuration(target, config)
+        save_private_json(backup_path, {"friendly_rules": previous["friendly_rules"]})
     except (ValidationError, AdminError, OSError, subprocess.TimeoutExpired) as exc:
         try:
             persist_xray_configuration(previous, old_config)
@@ -3737,11 +3742,11 @@ def xray_geofiles_settings(payload: dict[str, Any]) -> dict[str, Any]:
         items.append({"tag": tag, "filename": f"{tag}.dat", "url": url, "enabled": True,
                       "auto_update": payload["auto_update"], "update_interval": payload["interval"],
                       "updated_at": old.get("updated_at", 0) if same else 0,
-                      "sha256": old.get("sha256", "") if same else ""})
+                      "sha256": old.get("sha256", "") if same else "", "revision": old.get("revision", "") if same else ""})
     # Keep expert entries, but our downloader never fetches their arbitrary URLs.
     settings["geofiles"] = items + [item for item in settings["geofiles"] if item.get("tag") not in {"geoip", "geosite"}]
     save_private_json(XRAY_SETTINGS, settings)
-    return {"saved": True, "geofiles": items, "downloaded": False}
+    return {"saved": True, "geofiles": items, "downloaded": False, "recovery_ready": geo_recovery_ready()}
 
 
 class GeoNoRedirect(urllib.request.HTTPRedirectHandler):
@@ -3753,7 +3758,10 @@ def geo_fetch(url, limit, destination=None):
     # Request is made only for a complete fixed catalog URL or its checksum.
     allowed = {base + name + suffix for base in GEO_CATALOG.values()
                for name in ("geoip.dat", "geosite.dat") for suffix in ("", ".sha256sum")}
-    if url not in allowed:
+    repositories = {base.split("raw.githubusercontent.com/",1)[1].removesuffix("/release/") for base in GEO_CATALOG.values()}
+    api_urls = {f"https://api.github.com/repos/{repo}/commits/release" for repo in repositories}
+    pinned = any(re.fullmatch(r"https://raw\.githubusercontent\.com/" + re.escape(repo) + r"/[0-9a-f]{40}/(?:geoip|geosite)\.dat(?:\.sha256sum)?", url) for repo in repositories)
+    if url not in allowed and url not in api_urls and not pinned:
         raise ValidationError("GeoFile URL is not in the catalog")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), GeoNoRedirect())
     request = urllib.request.Request(url, headers={"User-Agent": "wdtt-control-panel", "Accept-Encoding": "identity"})
@@ -3781,8 +3789,10 @@ def geo_fetch(url, limit, destination=None):
     return bytes(body) if destination is None else digest.hexdigest()
 
 
-def geo_stage_item(item, stage):
+def geo_stage_item(item, stage, revision=None):
     url = geofile_catalog_url(item)
+    if revision:
+        url = url.replace("/release/", f"/{revision}/", 1)
     filename = item["filename"]
     checksum = geo_fetch(url + ".sha256sum", 1024).decode("ascii", errors="replace").strip()
     match = re.fullmatch(r"([0-9a-fA-F]{64})(?:\s+\*?" + re.escape(filename) + r")?", checksum)
@@ -3797,7 +3807,20 @@ def geo_stage_item(item, stage):
     if actual != expected:
         raise ValidationError("GeoFile checksum mismatch; previous file kept")
     os.chmod(candidate, 0o600)
-    return {**item, "updated_at": int(time.time()), "sha256": actual}
+    return {**item, "updated_at": int(time.time()), "sha256": actual, **({"revision":revision} if revision else {})}
+
+
+def geo_catalog_revision(item):
+    url = geofile_catalog_url(item)
+    repo = url.split("raw.githubusercontent.com/",1)[1].split("/release/",1)[0]
+    try:
+        data = json.loads(geo_fetch(f"https://api.github.com/repos/{repo}/commits/release", 256 * 1024))
+        revision = data["sha"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ValidationError("Cannot determine a pinned GeoFile catalog revision") from exc
+    if not isinstance(revision,str) or not re.fullmatch(r"[0-9a-f]{40}",revision):
+        raise ValidationError("Invalid catalog revision")
+    return revision
 
 
 def geo_file_hash(path):
@@ -3808,17 +3831,174 @@ def geo_file_hash(path):
     return digest.hexdigest()
 
 
+GEO_NAMES = ("geoip.dat", "geosite.dat")
+
+
+def geo_sync_dir(path):
+    if os.name == "posix":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try: os.fsync(fd)
+        finally: os.close(fd)
+
+
+def geo_write_bytes(path, data):
+    fd, filename = tempfile.mkstemp(prefix=".geo-write-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data); handle.flush(); os.fsync(handle.fileno())
+        os.chmod(filename, 0o600)
+        os.replace(filename, path)
+        geo_sync_dir(path.parent)
+    finally:
+        Path(filename).unlink(missing_ok=True)
+
+
+def geo_durable_json(path, data):
+    geo_write_bytes(path, json.dumps(data, ensure_ascii=False).encode("utf-8"))
+
+
+@contextmanager
+def geo_transaction_lock():
+    if XRAY_ASSETS.absolute().resolve() != XRAY_ASSETS.absolute() or XRAY_ASSETS.is_symlink():
+        raise ValidationError("Unsafe GeoFile asset directory")
+    XRAY_ASSETS.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix":
+        for path in (XRAY_ASSETS, XRAY_SETTINGS.parent):
+            meta = path.stat()
+            if meta.st_uid != os.getuid() or stat.S_IMODE(meta.st_mode) & 0o077:
+                raise ValidationError("Dedicated GeoFile state must be owner-only")
+        import fcntl
+        fd = os.open(XRAY_ASSETS / ".geo-lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+    else:
+        yield  # Windows is the isolated test environment; managed runtime is Linux.
+
+
+def geo_transaction_dir():
+    directory = XRAY_ASSETS / ".geo-transaction"
+    if directory.is_symlink() or directory.resolve() != directory.absolute():
+        raise ValidationError("Unsafe GeoFile transaction path")
+    if directory.exists() and os.name == "posix":
+        meta = directory.stat()
+        if meta.st_uid != os.getuid() or stat.S_IMODE(meta.st_mode) & 0o077:
+            raise ValidationError("GeoFile transaction must be owner-only")
+    return directory
+
+
+def geo_clean_transaction(directory):
+    # Only ever remove the fixed private transaction names; no recursive deletes.
+    (directory / "journal.json").unlink(missing_ok=True)
+    geo_sync_dir(directory)
+    for filename in (*GEO_NAMES, "settings.json"):
+        (directory / filename).unlink(missing_ok=True)
+    for temp in directory.glob(".geo-write-*"):
+        if temp.is_file() and not temp.is_symlink(): temp.unlink()
+    directory.rmdir()
+    geo_sync_dir(directory.parent)
+
+
+def geo_restore_transaction(force=False, cleanup_committed=False):
+    """Called under geo_transaction_lock. Prepared is rolled back idempotently.
+    Committed is a coherent generation, retained during a synchronous restart so
+    that the original caller may still restore if restart fails.
+    """
+    directory = geo_transaction_dir()
+    if not directory.exists(): return False
+    marker = directory / "journal.json"
+    if not marker.exists():
+        # Incomplete staging before first replacement or cleanup after commit.
+        geo_clean_transaction(directory)
+        return False
+    if marker.is_symlink(): raise AdminError("Unsafe GeoFile recovery journal")
+    data = read_private_json(marker)
+    if not isinstance(data, dict) or set(data) != {"phase", "files"} or data["phase"] not in {"prepared", "committed"} or not isinstance(data["files"], dict) or set(data["files"]) != {*GEO_NAMES, "settings.json"}:
+        raise AdminError("Invalid GeoFile transaction journal; operator recovery required")
+    if data["phase"] == "committed" and not force:
+        if cleanup_committed: geo_clean_transaction(directory)
+        return False
+    # Verify all backups before replacing either active file.
+    backups = {}
+    for filename, digest in data["files"].items():
+        if digest is None:
+            backups[filename] = None
+            continue
+        backup = directory / filename
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest) or backup.is_symlink() or not backup.is_file() or backup.stat().st_size > GEOFILE_MAX_BYTES or geo_file_hash(backup) != digest:
+            raise AdminError("GeoFile rollback backup invalid; refusing partial restore")
+        backups[filename] = backup
+    if data["phase"] == "committed":
+        geo_durable_json(marker, {**data, "phase": "prepared"})
+    for filename, backup in backups.items():
+        destination = XRAY_SETTINGS if filename == "settings.json" else XRAY_ASSETS / filename
+        if backup is None:
+            destination.unlink(missing_ok=True); geo_sync_dir(destination.parent)
+        else:
+            geo_write_bytes(destination, backup.read_bytes())
+    geo_clean_transaction(directory)
+    return True
+
+
+def geo_begin_transaction():
+    directory = geo_transaction_dir()
+    directory.mkdir(mode=0o700)
+    files = {}
+    for filename in (*GEO_NAMES, "settings.json"):
+        source = XRAY_SETTINGS if filename == "settings.json" else XRAY_ASSETS / filename
+        if source.is_symlink(): raise ValidationError("Unsafe GeoFile transaction source")
+        if source.exists():
+            if not source.is_file() or source.stat().st_size > GEOFILE_MAX_BYTES:
+                raise ValidationError("GeoFile transaction backup too large or unsafe")
+            geo_write_bytes(directory / filename, source.read_bytes())
+            files[filename] = geo_file_hash(directory / filename)
+        else:
+            files[filename] = None
+    geo_durable_json(directory / "journal.json", {"phase": "prepared", "files": files})
+    geo_sync_dir(directory.parent)
+    return files
+
+
+def geo_catalog_pair(settings, automatic=False):
+    standard = [item for item in settings["geofiles"] if item.get("tag") in {"geoip", "geosite"}]
+    if len(standard) != 2 or {item.get("tag") for item in standard} != {"geoip", "geosite"}:
+        raise ValidationError("Both GeoIP and GeoSite catalog files must be configured")
+    urls = [geofile_catalog_url(item) for item in standard]
+    if urls[0].rsplit("/", 1)[0] != urls[1].rsplit("/", 1)[0] or not all(item.get("enabled", True) for item in standard):
+        raise ValidationError("GeoIP and GeoSite must be enabled from the same catalog")
+    if automatic and not all(item.get("auto_update") for item in standard):
+        raise ValidationError("Automatic updates require both GeoIP and GeoSite enabled for auto update")
+    return standard
+
+
+def geo_recovery_ready():
+    marker = XRAY_SETTINGS.with_name("geo-recovery-enabled")
+    if SKIP_SYSTEMD: return True
+    if marker.is_symlink() or not marker.is_file(): return False
+    unit = run(["systemctl", "show", "--property=ExecStartPre", "--value", XRAY_SERVICE], timeout=10)
+    return unit.returncode == 0 and "/usr/bin/python3 -m wdtt_panel.admin --recover-geofiles" in unit.stdout
+
+
 def refresh_geo_batch(settings, items):
     if not items:
         return []
+    if len(items) != 2 or {item.get("tag") for item in items} != {"geoip", "geosite"}:
+        raise ValidationError("GeoFile refresh requires the complete catalog pair")
     if XRAY_SERVICE != "wdtt-xray.service" or (not SKIP_SYSTEMD and not shutil.which("xray")):
         raise ValidationError("GeoFile update requires dedicated WDTT Xray")
+    if not geo_recovery_ready():
+        raise ValidationError("Enable the dedicated GeoFile recovery hook before updating")
     # All requested files must be trusted before any host files are touched.
-    for item in items:
-        geofile_catalog_url(item)
+    urls = [geofile_catalog_url(item) for item in items]
+    if urls[0].rsplit("/",1)[0] != urls[1].rsplit("/",1)[0]:
+        raise ValidationError("GeoFile catalog sources must match")
     if XRAY_ASSETS.absolute().resolve() != XRAY_ASSETS.absolute() or XRAY_ASSETS.is_symlink():
         raise ValidationError("GeoFile assets must use the dedicated local directory")
-    XRAY_ASSETS.mkdir(parents=True, exist_ok=True)
+    XRAY_ASSETS.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix" and (XRAY_ASSETS.stat().st_uid != os.getuid() or stat.S_IMODE(XRAY_ASSETS.stat().st_mode) & 0o077):
+        raise ValidationError("Dedicated GeoFile assets must be owner-only")
     actual_config = read_private_json(XRAY_CONFIG)
     if actual_config is None and settings.get("enabled"):
         raise ValidationError("No valid dedicated Xray configuration")
@@ -3828,12 +4008,14 @@ def refresh_geo_batch(settings, items):
     with tempfile.TemporaryDirectory(prefix="geo-stage-", dir=XRAY_ASSETS) as workspace:
         root = Path(workspace)
         stage = root / "candidate"; stage.mkdir(mode=0o700)
-        old = root / "previous"; old.mkdir(mode=0o700)
         for existing in XRAY_ASSETS.glob("*.dat"):
             if existing.is_symlink() or not existing.is_file() or existing.stat().st_size > GEOFILE_MAX_BYTES:
                 raise ValidationError("Unsafe existing GeoFile")
             shutil.copyfile(existing, stage / existing.name)
-        refreshed = [geo_stage_item(item, stage) for item in items]
+        # A release branch may move during downloads. Both catalog files must
+        # come from the same immutable publisher revision.
+        revision = geo_catalog_revision(items[0])
+        refreshed = [geo_stage_item(item, stage, revision) for item in items]
         changed = [item for item in refreshed if not (XRAY_ASSETS / item["filename"]).is_file() or
                    geo_file_hash(XRAY_ASSETS / item["filename"]) != item["sha256"]]
         if actual_config is not None and changed:
@@ -3844,63 +4026,57 @@ def refresh_geo_batch(settings, items):
         by_tag = {item["tag"]: item for item in refreshed}
         next_settings = {**settings, "geofiles": [by_tag.get(item["tag"], item) for item in settings["geofiles"]]}
         active = bool(changed) and not SKIP_SYSTEMD and run(["systemctl", "is-active", "--quiet", XRAY_SERVICE]).returncode == 0
-        replaced = []
         try:
-            for item in changed:
-                filename = item["filename"]
-                dest = XRAY_ASSETS / filename
-                if dest.exists():
-                    shutil.copyfile(dest, old / filename)
-                    os.chmod(old / filename, 0o600)
-                os.replace(stage / filename, dest)
-                replaced.append(filename)
+            with geo_transaction_lock():
+                geo_restore_transaction(cleanup_committed=True)
+                files = geo_begin_transaction()
+                for item in changed:
+                    filename = item["filename"]
+                    os.replace(stage / filename, XRAY_ASSETS / filename)
+                geo_sync_dir(XRAY_ASSETS)
+                geo_durable_json(XRAY_SETTINGS, next_settings)
+                geo_durable_json(geo_transaction_dir() / "journal.json", {"phase":"committed", "files":files})
+            # Never hold the dedicated file lock across systemctl restart. Its
+            # ExecStartPre acquires the same lock, sees committed, and proceeds.
             if active and run(["systemctl", "restart", XRAY_SERVICE], timeout=60).returncode != 0:
                 raise AdminError("GeoFiles restart failed")
-            save_private_json(XRAY_SETTINGS, next_settings)
-        except (OSError, AdminError, subprocess.TimeoutExpired) as exc:
-            for filename in replaced:
-                dest = XRAY_ASSETS / filename
-                if (old / filename).exists():
-                    os.replace(old / filename, dest)
-                else:
-                    dest.unlink(missing_ok=True)
-            if active and run(["systemctl", "restart", XRAY_SERVICE], timeout=60).returncode != 0:
+        except (OSError, AdminError, ValidationError, subprocess.TimeoutExpired) as exc:
+            with geo_transaction_lock():
+                restored = geo_restore_transaction(force=True)
+            if restored and active and run(["systemctl", "restart", XRAY_SERVICE], timeout=60).returncode != 0:
                 raise AdminError("GeoFiles restored but Xray restart failed; operator action required") from exc
             raise AdminError("GeoFile update failed; previous active files restored") from exc
+        with geo_transaction_lock():
+            geo_restore_transaction(cleanup_committed=True)
         return [{**item, "changed": item in changed} for item in refreshed]
+
+
+def recover_geo_before_use():
+    # No directory creation for a normal read if no incomplete transaction exists.
+    if geo_transaction_dir().exists():
+        with geo_transaction_lock():
+            geo_restore_transaction(cleanup_committed=True)
 
 
 def xray_refresh_geofile(payload: dict[str, Any]) -> dict[str, Any]:
     tag = xray_tag(payload.get("tag"), "tag GeoFile")
+    if tag not in {"geoip", "geosite"}: raise ValidationError("Unknown catalog GeoFile")
+    recover_geo_before_use()
     settings = load_xray_settings()
-    found = next((item for item in settings["geofiles"] if item.get("tag") == tag and item.get("enabled", True)), None)
-    if not found:
-        raise ValidationError("Enabled GeoFile not found")
-    return refresh_geo_batch(settings, [found])[0]
+    refreshed = refresh_geo_batch(settings, geo_catalog_pair(settings))
+    return next(item for item in refreshed if item["tag"] == tag)
 
 
 def xray_refresh_auto_geofiles(payload: dict[str, Any]) -> dict[str, Any]:
+    recover_geo_before_use()
     settings = load_xray_settings()
-    now = int(time.time())
-    due = []
-    errors = []
-    for item in settings["geofiles"]:
-        if not item.get("enabled", True) or (not payload.get("force") and not item.get("auto_update")):
-            continue
-        if not payload.get("force") and int(item.get("updated_at") or 0) + interval_seconds(str(item.get("update_interval") or "1d")) > now:
-            continue
-        try:
-            geofile_catalog_url(item)
-        except ValidationError as exc:
-            errors.append({"tag": str(item.get("tag")), "error": str(exc)})
-            continue
-        due.append(item)
+    if not payload.get("force") and not any(item.get("tag") in {"geoip","geosite"} and item.get("enabled",True) and item.get("auto_update") and int(item.get("updated_at") or 0) + interval_seconds(str(item.get("update_interval") or "1d")) <= int(time.time()) for item in settings["geofiles"]):
+        return {"refreshed": [], "errors": []}
     try:
-        refreshed = refresh_geo_batch(settings, due)
+        refreshed = refresh_geo_batch(settings, geo_catalog_pair(settings, automatic=not payload.get("force")))
+        return {"refreshed": refreshed, "errors": []}
     except (ValidationError, AdminError, OSError, subprocess.TimeoutExpired) as exc:
-        refreshed = []
-        errors.append({"tag": "catalog", "error": str(exc)})
-    return {"refreshed": refreshed, "errors": errors}
+        return {"refreshed": [], "errors": [{"tag": "catalog", "error": str(exc)}]}
 
 
 def iptables_available() -> bool:
@@ -4278,6 +4454,11 @@ def dispatch(request: dict[str, Any]) -> Any:
 def main() -> int:
     # Boot-time firewall restoration must not acquire the request lock: Xray
     # may be starting while a request that holds it waits for systemd.
+    if sys.argv[1:] == ["--recover-geofiles"]:
+        if geo_transaction_dir().exists():
+            with geo_transaction_lock():
+                geo_restore_transaction()
+        return 0
     if sys.argv[1:] == ["--vless-firewall"]:
         apply_vless_firewall()
         return 0
@@ -4300,8 +4481,10 @@ def main() -> int:
             LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
             with LOCK_FILE.open("a", encoding="utf-8") as lock:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                recover_geo_before_use()
                 result = dispatch(request)
         else:
+            recover_geo_before_use()
             result = dispatch(request)
         print(json.dumps({"ok": True, "result": result}, ensure_ascii=False))
         return 0

@@ -150,58 +150,59 @@ class AdminDatabaseTests(unittest.TestCase):
 
     def test_geofile_above_64_mib_downloads_atomically_and_checks_limit(self):
         import hashlib
-        item = admin.default_xray_settings()["geofiles"][1]
-        chunk = b"x" * (1024 * 1024)
-        digest = hashlib.sha256()
-        for _ in range(74):
-            digest.update(chunk)
-        response = mock.MagicMock()
-        response.__enter__.return_value = response
-        response.geturl.side_effect = [item["url"] + ".sha256sum", item["url"]]
-        response.read1.side_effect = [digest.hexdigest().encode(), b""] + [chunk] * 74 + [b""]
-        opener = mock.MagicMock()
-        opener.open.return_value = response
-        settings = admin.default_xray_settings()
-        with mock.patch.object(admin.urllib.request, "build_opener", return_value=opener):
-            admin.refresh_geo_batch(settings, [item])
-        path = self.xray_assets / "geosite.dat"
-        self.assertEqual(path.stat().st_size, 74 * 1024 * 1024)
-        response.geturl.side_effect = [item["url"] + ".sha256sum", item["url"]]
-        response.read1.side_effect = [digest.hexdigest().encode(), b""] + [chunk] * 129 + [b""]
-        with mock.patch.object(admin.urllib.request, "build_opener", return_value=opener):
-            with self.assertRaisesRegex(admin.ValidationError, "size or deadline"):
-                admin.refresh_geo_batch(settings, [item])
-        self.assertEqual(path.stat().st_size, 74 * 1024 * 1024)
-        self.assertEqual(list(self.xray_assets.glob("geo-stage-*")), [])
+        settings = admin.default_xray_settings(); pair=settings["geofiles"]
+        large_chunk=b"x"*(1024*1024)
+        digest=hashlib.sha256()
+        for _ in range(74): digest.update(large_chunk)
+        revision="a"*40
+        base=pair[1]["url"].replace("/release/",f"/{revision}/")
+        response=mock.MagicMock();response.__enter__.return_value=response
+        response.geturl.side_effect=[base+".sha256sum",base]
+        response.read1.side_effect=[digest.hexdigest().encode(), b""]+[large_chunk]*74+[b""]
+        opener=mock.MagicMock();opener.open.return_value=response
+        self.xray_assets.mkdir(mode=0o700)
+        stage=Path(self.temp.name)/"staged";stage.mkdir()
+        with mock.patch.object(admin.urllib.request,"build_opener",return_value=opener):
+            item=admin.geo_stage_item(pair[1],stage,revision)
+        self.assertEqual(item["sha256"],digest.hexdigest())
+        path=self.xray_assets/"geosite.dat";path.write_bytes(b"old")
+        self.assertEqual((stage/"geosite.dat").stat().st_size,74*1024*1024)
+        response.geturl.side_effect=[base+".sha256sum",base]
+        response.read1.side_effect=[digest.hexdigest().encode(),b""]+[large_chunk]*129+[b""]
+        with mock.patch.object(admin.urllib.request,"build_opener",return_value=opener):
+            with self.assertRaisesRegex(admin.ValidationError,"size or deadline"):
+                admin.geo_stage_item(pair[1],stage,revision)
+        self.assertEqual(path.read_bytes(),b"old")
 
     def test_catalog_checksum_fixed_urls_and_unchanged_files(self):
         import hashlib
         settings = admin.default_xray_settings()
         item = settings["geofiles"][0]
+        pair = settings["geofiles"]
         binary = b"synthetic database"
         digest = hashlib.sha256(binary).hexdigest()
         def fetch(url, limit, destination=None):
             if destination is None:
-                return (digest + "  geoip.dat\n").encode()
+                return digest.encode()
             destination.write(binary)
             return digest
-        with mock.patch.object(admin, "geo_fetch", side_effect=fetch) as loader:
-            first = admin.refresh_geo_batch(settings, [item])[0]
+        with mock.patch.object(admin, "geo_fetch", side_effect=fetch) as loader, mock.patch.object(admin,"geo_catalog_revision",return_value="a"*40):
+            first = admin.refresh_geo_batch(settings, pair)[0]
             self.assertTrue(first["changed"])
-            self.assertFalse(admin.refresh_geo_batch(settings, [item])[0]["changed"])
+            self.assertFalse(admin.refresh_geo_batch(settings, pair)[0]["changed"])
             self.assertEqual(first["sha256"], digest)
             count = loader.call_count
             with self.assertRaises(admin.ValidationError):
-                admin.refresh_geo_batch(settings, [{**item, "url":"https://127.0.0.1/geoip.dat"}])
+                admin.refresh_geo_batch(settings, [{**item, "url":"https://127.0.0.1/geoip.dat"}, pair[1]])
             self.assertEqual(loader.call_count, count)
         def bad(url, limit, destination=None):
             if destination is None:
                 return ("0" * 64).encode()
             destination.write(b"bad")
             return hashlib.sha256(b"bad").hexdigest()
-        with mock.patch.object(admin, "geo_fetch", side_effect=bad):
+        with mock.patch.object(admin, "geo_fetch", side_effect=bad), mock.patch.object(admin,"geo_catalog_revision",return_value="a"*40):
             with self.assertRaisesRegex(admin.ValidationError, "checksum mismatch"):
-                admin.refresh_geo_batch(settings, [item])
+                admin.refresh_geo_batch(settings, pair)
         self.assertEqual((self.xray_assets / "geoip.dat").read_bytes(), binary)
 
     def test_catalog_auto_and_config_validation_failure_no_change(self):
@@ -211,14 +212,14 @@ class AdminDatabaseTests(unittest.TestCase):
         with mock.patch.object(admin, "geo_fetch") as fetch:
             self.assertEqual(admin.xray_refresh_auto_geofiles({})["refreshed"], [])
             fetch.assert_not_called()
-        self.xray_assets.mkdir()
+        self.xray_assets.mkdir(mode=0o700)
         old = self.xray_assets / "geoip.dat"; old.write_bytes(b"old")
         admin.save_private_json(self.xray_config, {"inbounds":[],"outbounds":[]})
         digest = hashlib.sha256(b"new").hexdigest()
         def fetch(url, limit, destination=None):
             if destination is None: return digest.encode()
             destination.write(b"new"); return digest
-        with mock.patch.object(admin, "geo_fetch", side_effect=fetch), mock.patch.object(admin, "xray_validate_config", side_effect=admin.ValidationError("bad candidate")):
+        with mock.patch.object(admin, "geo_fetch", side_effect=fetch), mock.patch.object(admin,"geo_catalog_revision",return_value="a"*40), mock.patch.object(admin, "xray_validate_config", side_effect=admin.ValidationError("bad candidate")):
             result = admin.xray_refresh_auto_geofiles({"force":True})
         self.assertEqual(result["refreshed"], [])
         self.assertTrue(result["errors"])
@@ -254,6 +255,9 @@ class AdminDatabaseTests(unittest.TestCase):
         with self.assertRaisesRegex(admin.ValidationError, "differs"):
             admin.xray_save(payload)
         admin.save_private_json(self.xray_config, original)
+        prior_backup={"friendly_rules":[{"name":"Previous snapshot","outbound":"direct","domains":["example.net"]}]}
+        backup_path=self.xray_settings.with_name("xray-route-previous.json")
+        admin.save_private_json(backup_path,prior_backup)
         real = admin.persist_xray_configuration
         calls = []
         def fail_first(settings, config):
@@ -265,6 +269,7 @@ class AdminDatabaseTests(unittest.TestCase):
                 admin.xray_save(payload)
         self.assertEqual(admin.read_private_json(self.xray_config), original)
         self.assertEqual(admin.load_xray_settings()["friendly_rules"], [])
+        self.assertEqual(admin.read_private_json(backup_path),prior_backup)
 
     def test_geo_restart_failure_rolls_back_active_bytes(self):
         import hashlib
@@ -272,7 +277,7 @@ class AdminDatabaseTests(unittest.TestCase):
         item = settings["geofiles"][0]
         admin.save_private_json(self.xray_settings, settings)
         admin.save_private_json(self.xray_config, {"inbounds":[],"outbounds":[]})
-        self.xray_assets.mkdir()
+        self.xray_assets.mkdir(mode=0o700)
         old = self.xray_assets / "geoip.dat"; old.write_bytes(b"old")
         digest = hashlib.sha256(b"new").hexdigest()
         def fetch(url, limit, destination=None):
@@ -280,11 +285,65 @@ class AdminDatabaseTests(unittest.TestCase):
             destination.write(b"new"); return digest
         ok = subprocess.CompletedProcess([],0,"","")
         failed = subprocess.CompletedProcess([],1,"","")
-        with mock.patch.object(admin,"SKIP_SYSTEMD",False), mock.patch.object(admin.shutil,"which",return_value="xray"), mock.patch.object(admin,"geo_fetch",side_effect=fetch), mock.patch.object(admin,"xray_validate_config"), mock.patch.object(admin,"run",side_effect=[ok,failed,ok]):
+        with mock.patch.object(admin,"SKIP_SYSTEMD",False), mock.patch.object(admin.shutil,"which",return_value="xray"), mock.patch.object(admin,"geo_fetch",side_effect=fetch), mock.patch.object(admin,"xray_validate_config"), mock.patch.object(admin,"geo_recovery_ready",return_value=True), mock.patch.object(admin,"geo_catalog_revision",return_value="a"*40), mock.patch.object(admin,"run",side_effect=[ok,failed,ok]):
             with self.assertRaisesRegex(admin.AdminError,"previous active files restored"):
-                admin.refresh_geo_batch(settings,[item])
+                admin.refresh_geo_batch(settings,settings["geofiles"])
         self.assertEqual(old.read_bytes(),b"old")
         self.assertEqual(admin.read_private_json(self.xray_settings),settings)
+
+    def test_catalog_manual_and_one_due_auto_refresh_both_pinned(self):
+        import hashlib
+        settings = admin.default_xray_settings()
+        settings["geofiles"][1]["updated_at"] = int(time.time())
+        admin.save_private_json(self.xray_settings, settings)
+        seen=[]; revision="a"*40
+        def fetch(url, limit, destination=None):
+            seen.append(url)
+            if "api.github.com" in url: return json.dumps({"sha":revision}).encode()
+            self.assertIn("/"+revision+"/",url)
+            filename="geoip.dat" if "geoip.dat" in url else "geosite.dat"
+            data=filename.encode()
+            digest=hashlib.sha256(data).hexdigest()
+            if destination is None: return digest.encode()
+            destination.write(data); return digest
+        with mock.patch.object(admin,"geo_fetch",side_effect=fetch):
+            result=admin.xray_refresh_auto_geofiles({})
+            self.assertEqual(len(result["refreshed"]),2)
+            self.assertEqual(len(seen),5)
+            seen.clear()
+            admin.xray_refresh_geofile({"tag":"geoip"})
+            self.assertEqual(len(seen),5)
+            broken=admin.load_xray_settings();broken["geofiles"][1]["enabled"]=False
+            admin.save_private_json(self.xray_settings,broken)
+            seen.clear()
+            with self.assertRaises(admin.ValidationError): admin.xray_refresh_geofile({"tag":"geoip"})
+            self.assertEqual(seen,[])
+        self.assertEqual((self.xray_assets / "geoip.dat").read_bytes(),b"geoip.dat")
+        self.assertEqual((self.xray_assets / "geosite.dat").read_bytes(),b"geosite.dat")
+
+    def test_interrupted_geo_transaction_restores_both_and_settings(self):
+        self.xray_assets.mkdir(mode=0o700)
+        settings=admin.default_xray_settings();admin.save_private_json(self.xray_settings,settings)
+        for name in admin.GEO_NAMES: (self.xray_assets/name).write_bytes(("old-"+name).encode())
+        with admin.geo_transaction_lock():
+            files=admin.geo_begin_transaction()
+            (self.xray_assets/"geoip.dat").write_bytes(b"new partial")
+            admin.geo_durable_json(self.xray_settings,{"changed":True})
+        # Simulated process loss after first asset replacement: new invocation must
+        # restore the full old generation and settings, then clear the journal.
+        with admin.geo_transaction_lock(): self.assertTrue(admin.geo_restore_transaction())
+        self.assertEqual(admin.read_private_json(self.xray_settings),settings)
+        self.assertEqual((self.xray_assets/"geoip.dat").read_bytes(),b"old-geoip.dat")
+        self.assertEqual((self.xray_assets/"geosite.dat").read_bytes(),b"old-geosite.dat")
+        self.assertFalse(admin.geo_transaction_dir().exists())
+        with admin.geo_transaction_lock():
+            files=admin.geo_begin_transaction()
+            for name in admin.GEO_NAMES: (self.xray_assets/name).write_bytes(b"new complete")
+            admin.geo_durable_json(admin.geo_transaction_dir()/"journal.json",{"phase":"committed","files":files})
+            self.assertFalse(admin.geo_restore_transaction())
+            self.assertEqual((self.xray_assets/"geoip.dat").read_bytes(),b"new complete")
+            self.assertTrue(admin.geo_restore_transaction(force=True))
+        self.assertEqual((self.xray_assets/"geoip.dat").read_bytes(),b"old-geoip.dat")
 
     def test_vless_create_export_and_delete_preserves_other_inbounds(self):
         certificate = Path(self.temp.name) / "fullchain.pem"

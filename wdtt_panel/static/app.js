@@ -6,7 +6,7 @@
   const CSRF = meta("csrf-token");
   const PUBLIC_HOST = meta("public-host");
   const PANEL_VERSION = meta("panel-version");
-  const state = { overview: null, users: [], selectedUsers: new Set(), userSort: { key: "", direction: "asc" }, logs: [], logsMeta: null, editing: null, userRefreshTimer: null, xray: { inbounds: [], outbounds: [], routing_rules: [], geofiles: [] }, xrayGateway: null, warp: null, cascade: null, vkHashes: [], telegram: null };
+  const state = { overview: null, users: [], selectedUsers: new Set(), userSort: { key: "", direction: "asc" }, logs: [], logsMeta: null, editing: null, userRefreshTimer: null, xray: { inbounds: [], outbounds: [], routing_rules: [], routes: [], friendly_rules: [], geofiles: [] }, xrayGateway: null, warp: null, cascade: null, vkHashes: [], telegram: null };
 
   const $ = (selector) => document.querySelector(selector);
   const $$ = (selector) => [...document.querySelectorAll(selector)];
@@ -1273,7 +1273,7 @@
     if (!rule.name || (!rule.domains && !rule.ip_cidrs && !rule.geosite && !rule.geoip)) { toast("Укажите название и хотя бы один домен, IP/CIDR или Geo‑набор", true); return; }
     if (index >= 0) state.xray.friendly_rules[index] = rule; else state.xray.friendly_rules.push(rule);
     $("#xray-rule-dialog").close(); renderCompactFriendlyRules();
-    toast("Правило сохранено. Нажмите «Сохранить и применить».");
+    invalidateRouteReview(); toast("Правило в черновике. Нажмите «Проверить изменения».");
   }
 
   function renderFriendlyRoutes() {
@@ -1361,8 +1361,8 @@
   async function saveGeoCatalog() {
     if (!confirm("Сохранить источник и график GeoFiles? Правила не меняются, автоматическое обновление может перезапустить отдельный WDTT Xray.")) return;
     try {
-      await api("xray/geofiles/settings", {method:"POST",body:{source:$("#xray-geo-source").value,auto_update:$("#xray-geo-auto").checked,interval:$("#xray-geofile-interval").value}});
-      toast("График GeoFiles сохранён"); await loadXray();
+      const saved = await api("xray/geofiles/settings", {method:"POST",body:{source:$("#xray-geo-source").value,auto_update:$("#xray-geo-auto").checked,interval:$("#xray-geofile-interval").value}});
+      toast(saved.recovery_ready === false ? "График сохранён, но требуется включить безопасное восстановление на выделенном сервере" : "График GeoFiles сохранён"); await loadXray();
     } catch(error) { toast(error.message,true); }
   }
 
