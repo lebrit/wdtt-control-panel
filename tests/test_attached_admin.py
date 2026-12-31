@@ -92,6 +92,7 @@ class NativeHandler(BaseHTTPRequestHandler):
                 ports=form.get("ports", ""), active_devices=0, down_bytes=0, up_bytes=0,
                 expires_at=int(time.time()) + int(form.get("days", 30)) * 86400,
             )
+            if state.get("stock_create_null"): row["device_ids"] = None
             records[password] = row
             return self._respond(200, row)
         password = form.get("password")
@@ -350,14 +351,38 @@ class AttachedTests(unittest.TestCase):
 
     def test_unknown_or_duplicate_raw_device_list_rejected_before_mutation(self):
         first = self.list_row()
-        for values in (None, [DEVICE, DEVICE]):
+        for values in ("absent", None, [DEVICE, DEVICE]):
             row = self.native.state["records"][PASS]
-            row["device_ids"] = values
+            if values == "absent": row.pop("device_ids", None)
+            else: row["device_ids"] = values  # null conflicts with active_devices=1
             self.native.state["requests"].clear()
             response, body = self.request("attached/users/unbind-device", "POST", {"id": first["id"], "device_id": first["device_ids"][0]})
             self.assertEqual(response["status"], 502)
             self.assertEqual(body["code"], "invalid_native_response")
             self.assertFalse(any(row[0] == "POST" for row in self.native.state["requests"]))
+
+    def test_stock_explicit_null_create_and_unbound_list_compatible(self):
+        self.native.state["stock_create_null"] = True
+        created = self.result("attached/users/create", "POST", {"label":"Stock nil", "days":7, "max_devices":1})
+        self.assertEqual(created["device_ids"], [])
+        self.native.state["records"][PASS]["device_ids"] = None
+        self.native.state["records"][PASS]["active_devices"] = 0
+        rows = self.result("attached/users")["users"]
+        self.assertEqual([row["device_ids"] for row in rows], [[], []])
+        # Stock targeted unbind of the last device returns an explicit empty slice.
+        self.native.state["records"][PASS]["device_ids"] = [DEVICE]
+        self.native.state["records"][PASS]["active_devices"] = 1
+        original = next(row for row in self.result("attached/users")["users"] if row["label"].startswith("Demo"))
+        result = self.result("attached/users/unbind-device", "POST", {"id":original["id"],"device_id":original["device_ids"][0]})
+        self.assertEqual(result["device_ids"], [])
+
+    def test_stock_null_with_conflicting_or_missing_bound_evidence_fails_closed(self):
+        for evidence in ({"active_devices":1}, {"active_devices":None}, {"active_devices":0,"device_id":DEVICE}, {"active_devices":0,"device_count":1}, {"active_devices":0,"device_count":False}):
+            self.native.state["records"] = {PASS:{**entry(),"device_ids":None,**evidence}}
+            response, body = self.request("attached/users")
+            self.assertEqual(response["status"],502)
+            self.assertEqual(body["code"],"invalid_native_response")
+            self.assert_no_secrets(body)
 
     def test_validate_entire_update_before_any_native_call(self):
         uid = self.list_row()["id"]

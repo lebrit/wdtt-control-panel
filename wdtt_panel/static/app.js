@@ -1474,7 +1474,7 @@
     $("#cascade-domains").value = (settings.domains || []).join("\n");
     $("#cascade-ip-cidrs").value = (settings.ip_cidrs || []).join("\n");
     $("#cascade-eu-vless").value = settings.eu_vless_uri || "";
-    if (!settings.enabled) $("#cascade-info").textContent = "Каскад выключен: обычный трафик WDTT не меняется.";
+    if (!settings.enabled) $("#cascade-info").textContent = result.rules_active ? "Каскад отключён в настройках, но правила TPROXY ещё активны: требуется проверка." : "Каскад выключен; правила TPROXY не обнаружены.";
     else $("#cascade-info").textContent = `${result.rules_active ? "Правила TPROXY активны" : "Правила ещё не применены"} · EU: ${result.eu_summary || "не задан"} · Xray: ${result.xray_active ? "работает" : "не запущен"}.`;
   }
 
@@ -1831,13 +1831,27 @@
       init.headers["X-CSRF-Token"] = CSRF;
       init.body = JSON.stringify(body);
     }
-    const response = await fetch(`${BASE}api/attached/${route}`, init);
+    const expectedUrl = new URL(`${BASE}api/attached/${route}`,location.href);
+    const loopback = ["127.0.0.1", "[::1]", "localhost"].includes(expectedUrl.hostname);
+    const sameOrigin = expectedUrl.origin === location.origin && !expectedUrl.username && !expectedUrl.password && !expectedUrl.hash;
+    const secureReceiptOrigin = sameOrigin && window.isSecureContext === true &&
+      (expectedUrl.protocol === "https:" || (expectedUrl.protocol === "http:" && loopback));
+    if (!sameOrigin || (receiptClock !== null && !secureReceiptOrigin)) throw new Error("Untrusted mutation origin");
+    const response = await fetch(expectedUrl.href, init);
     const data = await response.json();
     if (receiptClock !== null) {
       // Same-origin HTTPS panel/WSGI Date, not a local browser wall clock.
       // An absent/malformed Date is deliberately not substituted with Date.now.
       const date = response.headers.get("Date");
-      const parsed = typeof date === "string" && /^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(date) ? Date.parse(date) : NaN;
+      // A server Date is evidence only from the same exact, nonredirected
+      // authenticated origin. HTTP is allowed solely for secure-context local
+      // test/development loopback, not arbitrary remote plain HTTP.
+      let trusted = false;
+      try {
+        const actualUrl = new URL(response.url);
+        trusted = secureReceiptOrigin && !response.redirected && response.type === "basic" && actualUrl.href === expectedUrl.href;
+      } catch (_) { /* no authoritative URL */ }
+      const parsed = trusted && typeof date === "string" && /^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(date) ? Date.parse(date) : NaN;
       receiptClock.serverDate = parsed;
       receiptClock.endMono = performance.now();
     }

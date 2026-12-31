@@ -399,9 +399,18 @@ class AttachedAdmin:
 
     @staticmethod
     def _device_ids(entry: dict[str, Any]) -> list[str]:
-        values = entry.get("device_ids")
-        # Absent/unknown is not an authoritative empty set. Duplicate raw IDs
-        # are a malformed upstream response, not something to normalize away.
+        # Stock qWDTT v1.5.1 serializes its nil []string as an explicit null
+        # (create/unbind-all). Absent is unknown, never a successful empty set.
+        if "device_ids" not in entry:
+            raise bad_response()
+        values = entry["device_ids"]
+        if values is None:
+            bound_count = entry.get("device_count")
+            if (_native_int(entry.get("active_devices")) != 0 or entry.get("device_id") not in (None, "")
+                    or (bound_count is not None and _native_int(bound_count) != 0)):
+                raise bad_response()
+            return []
+        # Duplicate raw IDs are malformed, not something to normalize away.
         if not isinstance(values, list) or not all(isinstance(v, str) and 1 <= len(v) <= 4096 for v in values):
             raise bad_response()
         if len(set(values)) != len(values):
@@ -586,7 +595,7 @@ class AttachedAdmin:
             try:
                 if response.get("password") is not None and not hmac.compare_digest(self._secret(response["password"]), password):
                     raise bad_response()
-                if response.get("device_ids") is None:
+                if "device_ids" not in response:
                     response, records = self._find(uid)
                 if (not hmac.compare_digest(self._secret(response.get("password")), password)
                         or set(self._device_ids(response)) != expected_devices):

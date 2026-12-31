@@ -339,6 +339,30 @@ class AdminDatabaseTests(unittest.TestCase):
                     fetch.assert_not_called()
                 self.assertEqual(admin.read_private_json(self.xray_settings), saved)
 
+    def test_legacy_full_save_omitted_geo_keeps_invalid_exact_pair(self):
+        defaults = admin.default_xray_settings()
+        for previous in (None, [], [defaults["geofiles"][0]], [defaults["geofiles"][0], defaults["geofiles"][0], defaults["geofiles"][1]]):
+            saved = {**defaults, "geofiles": previous}
+            admin.save_private_json(self.xray_settings, saved)
+            with mock.patch.object(admin,"geo_fetch") as fetch:
+                admin.xray_save({"enabled":False,"mode":"managed"})
+                self.assertEqual(admin.read_private_json(self.xray_settings)["geofiles"],previous)
+                self.assertTrue(admin.xray_refresh_auto_geofiles({"force":True})["errors"])
+                fetch.assert_not_called()
+        malformed = [{**defaults["geofiles"][0], "auto_update":"false"}, defaults["geofiles"][1]]
+        with self.assertRaises(admin.ValidationError): admin.xray_save({"mode":"managed","geofiles":malformed})
+        self.xray_settings.unlink()
+        self.assertEqual(admin.normalize_xray_settings({"mode":"managed"})["geofiles"],defaults["geofiles"])
+
+    def test_cascade_rules_status_not_derived_from_oneshot_unit(self):
+        active=subprocess.CompletedProcess([],0,"","");inactive=subprocess.CompletedProcess([],1,"","")
+        for rules,unit in ((True,False),(False,True)):
+            with mock.patch.object(admin,"SKIP_SYSTEMD",False),mock.patch.object(admin,"iptables_available",return_value=True),mock.patch.object(admin,"cascade_iptables",return_value=active if rules else inactive),mock.patch.object(admin,"run",side_effect=[active if unit else inactive,active]):
+                status=admin.cascade_status({})
+            self.assertEqual(status["rules_active"],rules)
+            self.assertEqual(status["unit_active"],unit)
+            self.assertTrue(status["service_active_is_diagnostic"])
+
     def test_cascade_existing_pair_no_forced_fetch_or_locked_oneshot(self):
         settings = admin.default_xray_settings(); settings["enabled"] = True
         for item in settings["geofiles"]: item["auto_update"] = False

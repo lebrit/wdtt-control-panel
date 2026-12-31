@@ -2696,6 +2696,8 @@ def normalize_xray_geofiles(value: Any) -> list[dict[str, Any]]:
         if not isinstance(raw, dict):
             raise ValidationError(f"GeoFile {index + 1}: нужен объект")
         tag = xray_tag(raw.get("tag"), "tag GeoFile")
+        if tag in {"geoip", "geosite"} and (raw.get("tag") != tag or raw.get("filename") != f"{tag}.dat" or not isinstance(raw.get("url"), str) or not raw["url"] or raw["url"] != raw["url"].strip() or type(raw.get("enabled")) is not bool or type(raw.get("auto_update")) is not bool):
+            raise ValidationError("Incomplete standard GeoFile; select its source explicitly")
         if tag in tags:
             raise ValidationError(f"GeoFile с tag {tag} указан дважды")
         tags.add(tag)
@@ -2847,7 +2849,13 @@ def normalize_xray_settings(payload: dict[str, Any]) -> dict[str, Any]:
     if not 1024 <= gateway_port <= 65535:
         raise ValidationError("Порт шлюза Xray должен быть от 1024 до 65535")
     settings["gateway_inbound_port"] = gateway_port
-    settings["geofiles"] = normalize_xray_geofiles(payload.get("geofiles", settings["geofiles"]))
+    if "geofiles" in payload:
+        settings["geofiles"] = normalize_xray_geofiles(payload["geofiles"])
+    elif XRAY_SETTINGS.exists() or XRAY_SETTINGS.is_symlink():
+        # Legacy full save may omit GeoFiles. Preserve the exact recorded value
+        # including invalid/empty/partial data; defaults are first setup only.
+        raw = read_exact_xray_settings()
+        settings["geofiles"] = raw.get("geofiles", [])
     settings["routes"] = normalize_xray_routes(payload.get("routes", []))
     settings["friendly_rules"] = normalize_xray_friendly_rules(payload.get("friendly_rules", []))
     if settings["mode"] == "raw":
@@ -3984,9 +3992,9 @@ def stored_geo_pair(value):
     return standard
 
 
-def load_stored_geo_settings():
+def read_exact_xray_settings():
     # Validate raw on-disk input, including duplicate JSON keys, separately
-    # from normal settings loading. No download may invent a missing partner.
+    # from normal settings loading.
     def unique_object(pairs):
         data = {}
         for key, value in pairs:
@@ -4001,6 +4009,11 @@ def load_stored_geo_settings():
         raise ValidationError("Save a valid GeoFile pair explicitly before updating") from exc
     if not isinstance(raw, dict):
         raise ValidationError("Invalid stored GeoFile configuration")
+    return raw
+
+
+def load_stored_geo_settings():
+    raw = read_exact_xray_settings()
     stored_geo_pair(raw.get("geofiles"))
     return {**load_xray_settings(), "geofiles": raw["geofiles"]}
 
@@ -4313,7 +4326,9 @@ def cascade_status(payload: dict[str, Any]) -> dict[str, Any]:
     return {
         "settings": settings,
         "xray_active": (not SKIP_SYSTEMD and run(["systemctl", "is-active", "--quiet", XRAY_SERVICE]).returncode == 0),
-        "service_active": service_active,
+        "service_active": service_active,  # legacy diagnostic: oneshot unit state
+        "unit_active": service_active,
+        "service_active_is_diagnostic": True,
         "rules_active": rules_active,
         "eu_summary": summary,
     }
