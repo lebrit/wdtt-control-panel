@@ -2055,7 +2055,7 @@
       note="Операция отправляется. Не повторяйте её автоматически.";render();
       try {
         const result=await attachedRequest("managed/"+selected.operation,{plan:data.plan,revision:data.revision,
-          state_hash:data.state_hash,candidate_hash:data.candidate_hash,approve:true},null,45000);
+          state_hash:data.state_hash,candidate_hash:data.candidate_hash,approve:true},null,90000);
         if(token!==generation) return;
         if(!currentOk(result) || !samePlan(result.plan,data.plan) || result.revision!==data.revision+1 ||
           result.state_hash===data.state_hash) throw new Error();

@@ -129,6 +129,17 @@ class BridgeTests(unittest.TestCase):
             self.bridge.dispatch("preview","POST",{"plan":PLAN_B})
         self.assertEqual(self.bridge._exchange.call_args_list[-1].args[0],"preview")
 
+    def test_contradictory_proof_without_preview_or_apply_is_not_authority(self):
+        self.mock.verified=True
+        good=self.mock.exchange("capabilities",{})
+        for item in ({**good,"preview":False}, {**good,"apply":False}):
+            c=bridge.cap_result(item)
+            self.assertFalse(c["handoff_verified"])
+            self.assertFalse(c["apply"])
+            self.assertFalse(c["rollback"])
+        self.assertGreaterEqual(bridge.MUTATION_TIMEOUT,60)
+        self.assertLess(bridge.MUTATION_TIMEOUT,90)
+
     def test_verified_synthetic_exact_receipt_and_no_replay(self):
         self.mock.verified=True
         review=self.bridge.dispatch("preview","POST",{"plan":PLAN_B})

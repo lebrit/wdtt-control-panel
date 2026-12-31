@@ -21,6 +21,10 @@ from .managed_setup import LABEL, PlanError, normalize
 SOCKET_PATH = Path("/run/qwdtt-managed-controller/control.sock")
 MAX_BYTES = 256 * 1024
 MAX_PLAN = 64 * 1024
+# P1 proof plus candidate/rollback health checks can consume about 60s.
+# Keep a finite budget; lost mutation response always remains uncertain.
+MUTATION_TIMEOUT = 75.0
+READ_TIMEOUT = 5.0
 HASH = re.compile(r"[0-9a-f]{64}\Z")
 MAX_REVISION = (1 << 53) - 1
 ROUTES = {
@@ -178,7 +182,7 @@ def cap_result(value: Any) -> dict[str, Any]:
     known_preview = obj["reason_code"] in {"ready", "handoff_unverified"}
     safe["preview"] = bool(obj["provided"] and obj["preview"] and known_preview)
     # Contradictory readiness bits never authorize a mutation or claim verified handoff.
-    safe["handoff_verified"] = bool(obj["provided"] and obj["handoff_verified"] and obj["reason_code"] == "ready")
+    safe["handoff_verified"] = bool(safe["preview"] and obj["apply"] and obj["handoff_verified"] and obj["reason_code"] == "ready")
     safe["apply"] = bool(safe["preview"] and obj["apply"] and safe["handoff_verified"])
     safe["rollback"] = bool(safe["apply"] and obj["rollback"])
     if obj["provided"] and obj["preview"] and not safe["handoff_verified"] and obj["reason_code"] == "ready":
@@ -245,7 +249,7 @@ class ManagedControllerBridge:
                 raise ValueError()
         except (ValueError, TypeError, RecursionError):
             raise ControllerBridgeError("invalid_request") from None
-        timeout = 35.0 if op in MUTATIONS else 5.0
+        timeout = MUTATION_TIMEOUT if op in MUTATIONS else READ_TIMEOUT
         deadline = time.monotonic() + timeout
         sent = False
         try:
