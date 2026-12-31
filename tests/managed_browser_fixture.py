@@ -33,6 +33,18 @@ def run():
             def call(*args, **kwargs):
                 if getattr(in_preview, "active", False):
                     raise AssertionError("Preview attempted a legacy helper")
+                if args and args[0] in {"xray.route_preview", "xray.save", "xray.geofiles.settings"}:
+                    action, payload = args
+                    if action == "xray.route_preview":
+                        return {"ok": True, "result": {"scope": "dedicated", "requires_restart": True,
+                                "confirm": "fixture-confirm", "expected_state": "fixture-state", "before": [],
+                                "after": payload.get("friendly_rules", []), "rollback": payload.get("rollback", False)}}
+                    if action == "xray.save":
+                        assert payload.get("route_edit") is True and payload.get("confirm") == "fixture-confirm"
+                        assert payload.get("expected_state") == "fixture-state"
+                    else:
+                        assert payload == {"source": "community", "auto_update": True, "interval": "1d"}
+                    return {"ok": True, "result": {"fixture": True}}
                 return method(*args, **kwargs)
             return call
 

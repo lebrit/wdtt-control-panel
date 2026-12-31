@@ -34,6 +34,12 @@ async function run(){
   await p.goto(service.origin+"/private/");await p.fill("[name=username]","admin");await p.fill("[name=password]","Panel-password-12345");await Promise.all([p.waitForNavigation(),p.click("button[type=submit]")]);
   await p.waitForFunction(()=>document.querySelector("#q-count")?.textContent?.trim()==="3");
   await p.waitForSelector("#q-telemetry:visible");assert.deepEqual(await p.locator("#q-telemetry-resources b").allTextContents(),["25%","50%","75%"]);
+  // The actual attached preview stays visible alongside real telemetry and never calls the native admin.
+  assert(await p.isVisible("#q-route-plan"));const nativeBefore=await service.counts();
+  await p.click("#q-route-plan");await p.click("#q-route-check");await p.waitForFunction(()=>document.querySelector("#q-route-result").textContent.includes('"apply_available": false'));
+  const draft=JSON.parse(await p.textContent("#q-route-result"));assert.equal(draft.mutates_host,false);assert.equal(draft.normalized.mode,"standalone");assert.equal(draft.config.inbounds[0].listen,"127.0.0.1");
+  assert.deepEqual(await service.counts(),nativeBefore);assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+  await p.click("#q-close");
   await p.click("a[href='#users']");await p.waitForSelector("#q-sort");
   await p.selectOption("#q-sort","total");await p.selectOption("#q-order","desc");assert((await p.locator(".q-row").first().textContent()).includes("Android"));
   const waitBatch=async n=>{await p.waitForFunction(n=>document.querySelector("#q-bulk-result").textContent.includes("подтверждено "+n+" из "+n),n);await p.waitForSelector("#q-refresh:enabled")};

@@ -23,7 +23,7 @@ const html = read("templates/index.html").replaceAll("{{BASE}}", base).replaceAl
 const login = read("templates/login.html").replaceAll("{{BASE}}", base).replaceAll("{{ERROR}}", "");
 const caps = {
   users: {list:true, create:true, update:true, deactivate:true, activate:true, delete:true, unbind_device:true, export_profile:true},
-  metrics: {traffic_counters:true, host:false, speed:false, quotas:false, route_health:false}, system_actions:false
+  metrics: {traffic_counters:true, host:false, speed:false, quotas:false, route_health:false}, system_actions:false, routing:{preview:true,apply:false}
 };
 const deployment = {mode:"attached", capabilities:caps, metrics_available:false};
 const fixtures = [["Demo phone A", 18642, 3281], ["Demo laptop", 10120, 4581], ["Demo phone B", 7351, 2879],
@@ -77,6 +77,7 @@ const server = createServer(async (req,res)=>{
   if(mode!=="legacy" && name==="attached/overview") return result({deployment,admin_api_reachable:true,
     users:users.length,devices:users.reduce((n,u)=>n+u.device_ids.length,0),active_devices:users.reduce((n,u)=>n+(u.active_devices||0),0),generated_password_limit:fixtureLimit,stats:null,host_metrics:null,tunnel_health:null,quota:null});
   if(mode!=="legacy" && name==="attached/users") return result({mode:"attached",users,password_limit:fixtureLimit,limit_source:"stock v1.5.1"});
+  if(post && name==="attached/sidecar/preview") return result({normalized:requests.at(-1).body,mutates_host:false,apply_available:false});
   if(post && name==="attached/users/profile") return result({id:requests.at(-1).body.id,qwdtt_url:profile,rawPort:56003,directPort:null});
   if(post && /^attached\/users\/(create|update|delete|deactivate|activate|unbind-device)$/.test(name)) {
     const action=name.split("/").at(-1), payload=requests.at(-1).body;
@@ -366,6 +367,21 @@ async function run(){
       await page.waitForFunction(()=>document.querySelector("#q-bulk-result").textContent.includes("остановлена: подтверждено 0 из 2"));
       assert.equal(confirmedPosts().length,duplicateStart);await page.click("#q-close");
       await page.click("#q-refresh");await page.waitForSelector("#q-refresh:enabled");assert.equal(confirmedPosts().length,duplicateStart);
+      // Preview has its own confirmed current capability, no host mutations, and no stale POST.
+      await page.evaluate(()=>location.hash="overview");await page.waitForSelector("#q-route-plan");
+      const previewStart=confirmedPosts().length;
+      await page.click("#q-route-plan");await page.click("#q-route-check");
+      await page.waitForFunction(()=>document.querySelector("#q-route-result").textContent.includes('"apply_available": false'));
+      assert.deepEqual(confirmedPosts().slice(previewStart).map(r=>r.name),["attached/sidecar/preview"]);
+      await page.evaluate(()=>{window.advanceManagementClock(120001);document.dispatchEvent(new Event("visibilitychange"))});
+      await page.waitForSelector("#q-error");assert(await page.isDisabled("#q-route-check"));
+      await page.evaluate(()=>document.querySelector("#q-route-check").dispatchEvent(new Event("click")));
+      assert.equal(confirmedPosts().length,previewStart+1);
+      await page.click("#q-close");await page.click("#q-refresh");await page.waitForSelector("#q-refresh:enabled");
+      caps.routing.preview=false;await page.click("#q-refresh");await page.waitForSelector("#q-refresh:enabled");
+      assert(!await page.isVisible("#q-route-plan"));
+      caps.routing.preview=true;await page.click("#q-refresh");await page.waitForSelector("#q-refresh:enabled");
+      await page.evaluate(()=>location.hash="users");await page.waitForSelector("#q-bulk-create");
       // A stale modal cannot dispatch any write even if submit is triggered after the button is disabled.
       await page.click("#q-bulk-create");
       await page.fill("[name=prefix]","Expired draft");

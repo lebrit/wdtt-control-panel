@@ -1329,41 +1329,55 @@
     finally { setBusy(button, false); }
   }
 
-  let routeReview = null;
+  let routeReview = null, routeOperationBusy = false;
+  function routeOperation(value) {
+    routeOperationBusy = value;
+    for (const id of ["#preview-xray-rules","#preview-xray-rollback","#save-xray-geo"]) $(id).disabled = value;
+    $("#apply-xray-rules").disabled = value || !routeReview;
+  }
   function invalidateRouteReview() {
     routeReview = null;
     $("#apply-xray-rules").disabled = true;
     $("#xray-route-review").textContent = "Изменения правил пока не проверены.";
   }
   async function reviewXrayRules(rollback = false) {
+    if (routeOperationBusy) return;
     invalidateRouteReview();
     const draft = JSON.stringify(collectFriendlyRules());
     const payload = rollback ? {rollback:true} : {friendly_rules:JSON.parse(draft)};
+    routeOperation(true);
     try {
       const result = await api("xray/routes/preview", {method:"POST",body:payload});
       if (draft !== JSON.stringify(collectFriendlyRules())) return;
       if (typeof result.confirm !== "string" || typeof result.expected_state !== "string") throw new Error("Проверка недоступна");
       routeReview = {payload, draft, result};
       $("#xray-route-review").textContent = JSON.stringify({scope:result.scope, restart:result.requires_restart, before:result.before, after:result.after}, null, 2);
-      $("#apply-xray-rules").disabled = false;
     } catch (error) { toast(error.message, true); }
+    finally { routeOperation(false); }
   }
   async function applyXrayRules() {
+    if (routeOperationBusy) return;
     const reviewed = routeReview;
     if (!reviewed || reviewed.draft !== JSON.stringify(collectFriendlyRules())) { invalidateRouteReview(); return; }
     if (!confirm("Применить проверенные правила к отдельному WDTT Xray? Возможен краткий перерыв. Предыдущий набор будет сохранён.")) return;
     invalidateRouteReview();
+    routeOperation(true);
     try {
       await api("xray/save", {method:"POST",body:{...reviewed.payload,route_edit:true,confirm:reviewed.result.confirm,expected_state:reviewed.result.expected_state}});
       toast("Правила применены"); await loadXray();
     } catch (error) { toast(error.message,true); }
+    finally { routeOperation(false); }
   }
   async function saveGeoCatalog() {
+    if (routeOperationBusy) return;
     if (!confirm("Сохранить источник и график GeoFiles? Правила не меняются, автоматическое обновление может перезапустить отдельный WDTT Xray.")) return;
+    invalidateRouteReview();
+    routeOperation(true);
     try {
       const saved = await api("xray/geofiles/settings", {method:"POST",body:{source:$("#xray-geo-source").value,auto_update:$("#xray-geo-auto").checked,interval:$("#xray-geofile-interval").value}});
       toast(saved.recovery_ready === false ? "График сохранён, но требуется включить безопасное восстановление на выделенном сервере" : "График GeoFiles сохранён"); await loadXray();
     } catch(error) { toast(error.message,true); }
+    finally { routeOperation(false); }
   }
 
   async function loadXray() {
@@ -2222,6 +2236,7 @@
       $("#q-count").textContent = $("#q-devices").textContent = "—";
       $("#q-active").textContent = $("#q-limit").textContent = "";
       $("#q-create").hidden = true;
+      $("#q-routing-plan-card").hidden = true;
       users = [];
       selected.clear();
       passwordLimit = null;
@@ -2282,6 +2297,7 @@
         $("#q-active").textContent = count(overview.active_devices) ? `Активных устройств · ${overview.active_devices}` : "Активность неизвестна";
         $("#q-sync").textContent = `Обновлено в ${new Date().toLocaleTimeString("ru-RU")} · каждые 30 с`;
         $("#q-create").hidden = !managementAllows("create") || remainingCapacity() < 1;
+        $("#q-routing-plan-card").hidden = !(managementFresh() && capabilities.routing?.preview === true);
         $("#q-error").hidden = true;
         chart();
         list();
@@ -2309,18 +2325,22 @@
     }
 
     const isolatedPlanButton = $("#q-route-plan");
-    isolatedPlanButton.hidden = capabilities.routing?.preview !== true;
+    const previewAllowed = () => !saving && !$("#q-refresh").disabled && requireManagement() && capabilities.routing?.preview === true;
     isolatedPlanButton.onclick = () => {
-      const current = open("План отдельной маршрутизации", `<p>Это только черновик отдельного qWDTT-процесса. Подключённая панель не может менять общий Xray, устанавливать WARP или обновлять файлы хоста. Для применения нужен выделенный контроллер, который пока не подключён.</p><label>Черновик маршрута<textarea id="q-route-draft" rows="12" spellcheck="false" style="width:100%"></textarea></label><button id="q-route-check" class="q-primary" type="button">Проверить черновик</button><pre id="q-route-result" style="white-space:pre-wrap"></pre>`);
+      if (!previewAllowed()) return;
+      const current = open("План отдельной маршрутизации", `<p>Это только черновик отдельного qWDTT-процесса. Подключённая панель не может менять общий Xray, устанавливать WARP или обновлять файлы хоста. Для применения нужен выделенный контроллер, который пока не подключён.</p><label>Черновик маршрута<textarea id="q-route-draft" rows="12" spellcheck="false"></textarea></label><button id="q-route-check" class="q-primary" type="button">Проверить черновик</button><pre id="q-route-result"></pre>`);
       $("#q-route-draft").value = JSON.stringify({version:1,mode:"standalone",listen_port:17890,default:"direct",egress:[],rules:[{egress:"block",domains:["example.org"],geosite:[],geoip:[]}]}, null, 2);
       $("#q-route-draft").oninput = () => { $("#q-route-result").textContent = ""; };
       $("#q-route-check").onclick = async () => {
+        if (!previewAllowed()) return;
         const draft = $("#q-route-draft").value;
+        const button = $("#q-route-check"); button.disabled = true;
         try {
           const result = await attachedRequest("sidecar/preview", JSON.parse(draft));
-          if (current !== generation || !modal.open || $("#q-route-draft").value !== draft) return;
+          if (current !== generation || !modal.open || $("#q-route-draft").value !== draft || !previewAllowed()) return;
           $("#q-route-result").textContent = JSON.stringify(result, null, 2);
         } catch(error) { if (current === generation && modal.open) message.textContent = error.message; }
+        finally { if (current === generation && modal.open && previewAllowed()) button.disabled = false; }
       };
     };
 

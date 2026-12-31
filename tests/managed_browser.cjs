@@ -63,6 +63,34 @@ async function run(){
    await page.waitForFunction(()=>document.querySelector("#managed-plan-status").textContent.includes("отклонён"));
    assert.equal(await page.inputValue("#managed-plan-result"),"");
    assert.equal(apiPosts.length,2);assert(apiPosts.every(x=>x.endsWith("/api/xray/route-plan")));
+   // Actual WSGI routes, synthetic helper: review -> explicit confirmation -> apply.
+   assert(await page.isDisabled("#apply-xray-rules"));
+   await page.click("#add-xray-friendly-rule");await page.fill("#xray-rule-name","Synthetic rule");
+   await page.fill("#xray-rule-domains","example.org");await page.locator("#xray-rule-form button[type=submit]").click();
+   const beforeReview=apiPosts.length;
+   const [review]=await Promise.all([page.waitForResponse(r=>r.url().endsWith("/api/xray/routes/preview")),page.click("#preview-xray-rules")]);
+   assert.equal(review.status(),200);await page.waitForSelector("#apply-xray-rules:enabled");console.log("route review rendered",width);
+   assert((await page.textContent("#xray-route-review")).includes("Synthetic rule"));assert.equal(apiPosts.length,beforeReview+1);
+   // Cancelling never applies. Then confirm only the reviewed draft.
+   page.once("dialog",d=>d.dismiss());await page.click("#apply-xray-rules");assert.equal(apiPosts.length,beforeReview+1);
+   page.once("dialog",d=>d.accept());
+   let releaseApply, signalApply;const holdApply=new Promise(r=>releaseApply=r),enteredApply=new Promise(r=>signalApply=r);
+   await page.route("**/api/xray/save",async route=>{signalApply();await holdApply;await route.continue()},{times:1});
+   const applyResponse=page.waitForResponse(r=>r.url().endsWith("/api/xray/save"));
+   await page.click("#apply-xray-rules");await enteredApply;
+   assert(await page.isDisabled("#apply-xray-rules"));assert(await page.isDisabled("#preview-xray-rules"));assert(await page.isDisabled("#save-xray-geo"));
+   await page.evaluate(()=>document.querySelector("#preview-xray-rules").dispatchEvent(new Event("click")));
+   assert.equal(apiPosts.length,beforeReview+2);
+   releaseApply();const apply=await applyResponse;
+   assert.equal(apply.status(),200);await page.waitForSelector("#preview-xray-rules:enabled");await page.waitForLoadState("networkidle");console.log("route apply confirmation",width);
+   const [rollbackReview]=await Promise.all([page.waitForResponse(r=>r.url().endsWith("/api/xray/routes/preview")),page.click("#preview-xray-rollback")]);
+   assert.equal(rollbackReview.status(),200);await page.waitForSelector("#apply-xray-rules:enabled");console.log("rollback review rendered",width);
+   await page.selectOption("#xray-geo-source","community");await page.selectOption("#xray-geofile-interval","1d");await page.check("#xray-geo-auto");
+   const beforeGeo=apiPosts.length;
+   page.once("dialog",d=>d.dismiss());await page.click("#save-xray-geo");assert.equal(apiPosts.length,beforeGeo);
+   page.once("dialog",d=>d.accept());const [geo]=await Promise.all([page.waitForResponse(r=>r.url().endsWith("/api/xray/geofiles/settings")),page.click("#save-xray-geo")]);
+   assert.equal(geo.status(),200);
+   assert.deepEqual(apiPosts.slice(2).map(p=>p.split("/api/").at(-1)),["xray/routes/preview","xray/save","xray/routes/preview","xray/geofiles/settings"]);
    await settle(page);
    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,"horizontal overflow "+width);
    assert.deepEqual(errors,[]);assert.deepEqual(external,[]);
@@ -71,4 +99,4 @@ async function run(){
   }
  }finally{if(browser)await browser.close();await service.stop()}
 }
-run().catch(error=>{console.error(error.message);process.exitCode=1});
+run().catch(error=>{console.error(error.stack);process.exitCode=1});

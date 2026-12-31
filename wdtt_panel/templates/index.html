@@ -10,7 +10,7 @@
   <meta name="https-port" content="{{HTTPS_PORT}}">
   <meta name="panel-version" content="{{VERSION}}">
   <title>WDTT Control</title>
-  <link rel="stylesheet" href="{{BASE}}static/app.css?v={{VERSION}}-ui5">
+  <link rel="stylesheet" href="{{BASE}}static/app.css?v={{VERSION}}-ui6">
 </head>
 <body class="login-body">
   <div id="toast" class="toast" role="status" hidden></div>
@@ -83,7 +83,7 @@
               </svg>
               <span><i class="q-map-path-a"></i>Путь A</span><span><i class="q-map-path-b"></i>Путь B</span>
             </div>
-            <p>Условная схема. Реальные маршруты и состояние туннелей недоступны.</p><button id="q-route-plan" type="button" hidden>Подготовить маршруты</button>
+            <p>Условная схема. Реальные маршруты и состояние туннелей недоступны.</p>
             <small>Нагрузка сервера, скорость и квоты недоступны.</small>
           </article>
         </div>
@@ -105,6 +105,7 @@
           </div>
           <small>Только наблюдение. Не управляет маршрутами и не подтверждает здоровье туннеля qWDTT.</small>
         </section>
+        <article class="q-card" id="q-routing-plan-card" hidden><button id="q-route-plan" type="button">Подготовить маршруты</button></article>
       </section>
       <section class="q-card q-directory" aria-label="Список пользователей">
         <div class="q-between" id="q-preview"><h2>Пользователи</h2><a href="#users">Все пользователи →</a></div>
@@ -460,6 +461,6 @@
   </dialog>
 
   </template>
-  <script src="{{BASE}}static/app.js?v={{VERSION}}-ui5" defer></script>
+  <script src="{{BASE}}static/app.js?v={{VERSION}}-ui6" defer></script>
 </body>
 </html>

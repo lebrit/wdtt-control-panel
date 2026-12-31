@@ -524,3 +524,7 @@ body.attached.light-theme {
 .q-t-item progress { width: 100%; height: 8px; accent-color: var(--aqua); }
 .q-t-item .q-t-bad { color: #e99898; }
 body.attached.light-theme .q-t-item .q-t-bad { color: #a4262c; }
+
+/* Attached route preview remains independent of telemetry and uses CSP-safe CSS. */
+#q-route-draft { width:100%; box-sizing:border-box; }
+#q-route-result { white-space:pre-wrap; overflow-wrap:anywhere; max-height:40vh; overflow:auto; }
