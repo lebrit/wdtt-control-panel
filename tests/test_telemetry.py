@@ -18,12 +18,12 @@ NOW = 1_800_000_000
 
 class AdapterTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp = tempfile.TemporaryDirectory(dir=Path.home() if os.name=='posix' else None)
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.path = self.root / "sample.json"
         self.cfg = {
-            "enabled": True, "snapshot_path": str(self.path), "host_metrics": True, "max_age_seconds": 60,
+            "enabled": True, "snapshot_path": str(self.path), "host_metrics": True, "disk_label": "Panel volume", "max_age_seconds": 60,
             "egresses": [
                 {"id": "primary", "name": "Основной выход", "kind": "hysteria2", "probe_scope": "egress"},
                 {"id": "backup", "name": "Резерв", "kind": "wireguard", "probe_scope": "egress"},
@@ -32,6 +32,7 @@ class AdapterTests(unittest.TestCase):
             "routes": [{"id": "standard", "name": "Основной маршрут", "egress_order": ["primary", "backup"]},
                        {"id": "optional", "name": "Локальный маршрут", "egress_order": ["local-check"]}],
         }
+        if os.name == "posix": self.cfg["expected_uid"] = os.getuid()
         self.sample = {
             "schema_version": 1, "generated_at": NOW-1,
             "host": {"source": "local_agent", "scope": "host", "observed_at": NOW-2,
@@ -199,6 +200,48 @@ class AdapterTests(unittest.TestCase):
         except OSError: self.skipTest("symlink permission unavailable")
         self.assertEqual(tm.read_telemetry(self.cfg, now=NOW)["snapshot_state"], "unavailable")
 
+    def test_local_only_neutral_labels_and_operator_disk_label(self):
+        for update in ({"snapshot_path":r"\\server\share\secret.json"},
+                       {"snapshot_path":r"\\?\C:\device.json"},
+                       {"disk_label":"192.0.2.9"},
+                       {"egresses":[{"id":"192.0.2.10","name":"Exit","kind":"direct","probe_scope":"egress"}]},
+                       {"egresses":[{"id":"a","name":"Private 192.0.2.9","kind":"direct","probe_scope":"egress"}]}):
+            self.assertEqual(tm.read_telemetry({**self.cfg,**update},now=NOW)["snapshot_state"],"invalid")
+        data=copy.deepcopy(self.sample); data["host"]["disk_label"]="Untrusted descriptor"
+        self.assertEqual(self.view(data)["snapshot_state"],"invalid")
+        data["host"].pop("disk_label")
+        self.assertEqual(self.view(data)["host"]["disk_label"],"Panel volume")
+
+    def test_observation_deadlines_at_exact_boundary_and_max_age_five(self):
+        cfg={**self.cfg,"max_age_seconds":5}
+        data=copy.deepcopy(self.sample)
+        view=self.view(data,cfg)
+        self.assertEqual(view["evaluated_at"],NOW)
+        self.assertEqual(view["valid_until"],NOW+4)
+        self.assertEqual(view["host"]["valid_until"],NOW+3)
+        self.assertEqual(view["egresses"][1]["valid_until"],NOW+1)
+        self.assertEqual(view["egresses"][2]["state"],"stale")
+        self.assertEqual(view["egresses"][2]["valid_until"],NOW)
+        self.assertEqual(view["routes"][0]["state"],"stale")
+        later=self.view(data,cfg,now=NOW+4)
+        self.assertEqual(later["snapshot_state"],"stale")
+        self.assertIsNone(later["host"]["cpu_percent"])
+
+    @unittest.skipUnless(os.name=="posix", "POSIX protected parent and UID")
+    def test_uid_required_shared_parent_and_symlink_path_rejected(self):
+        self.write()
+        cfg={**self.cfg,"expected_uid":None}
+        self.assertEqual(tm.read_telemetry(cfg,now=NOW)["snapshot_state"],"invalid")
+        sub=self.root/"shared"; sub.mkdir(mode=0o700)
+        target=sub/"state.json"; target.write_text(json.dumps(self.sample)); target.chmod(0o640)
+        sub.chmod(0o770)
+        cfg={**self.cfg,"snapshot_path":str(target)}
+        self.assertEqual(tm.read_telemetry(cfg,now=NOW)["snapshot_state"],"unavailable")
+        sub.chmod(0o700)
+        self.assertEqual(tm.read_telemetry(cfg,now=NOW)["snapshot_state"],"fresh")
+        link=self.root/"linked"; link.symlink_to(sub,target_is_directory=True)
+        self.assertEqual(tm.read_telemetry({**cfg,"snapshot_path":str(link/"state.json")},now=NOW)["snapshot_state"],"unavailable")
+
     @unittest.skipUnless(os.name=="posix", "POSIX file owner checks")
     def test_writable_or_wrong_owner_not_read(self):
         self.write(); self.path.chmod(0o666)
@@ -215,7 +258,7 @@ class AdapterTests(unittest.TestCase):
 
 class AgentTests(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory()
+        self.temp=tempfile.TemporaryDirectory(dir=Path.home() if os.name=='posix' else None)
         self.addCleanup(self.temp.cleanup)
         self.root=Path(self.temp.name)
         self.output=self.root/"telemetry.json"
@@ -223,6 +266,8 @@ class AgentTests(unittest.TestCase):
         self.cfg={"enabled":True,"host_metrics":True,"snapshot_path":str(self.output),"max_age_seconds":60,
                   "egresses":[{"id":"eg","name":"Test egress","kind":"direct","probe_scope":"egress"}],
                   "routes":[{"id":"route","name":"Test route","egress_order":["eg"]}]}
+        self.cfg["disk_label"]="Test volume"
+        if os.name == "posix": self.cfg["expected_uid"]=os.getuid()
         self.typed=tm.TelemetryConfig.from_mapping(self.cfg)
         self.data={"schema_version":1,"generated_at":NOW-2,
                    "egresses":[{"id":"eg","source":"supervised_probe","probe_scope":"egress",
@@ -269,7 +314,7 @@ class AgentTests(unittest.TestCase):
              mock.patch.object(agent.time,"time",return_value=NOW), \
              mock.patch.object(socket,"socket",side_effect=AssertionError("network not allowed")), \
              mock.patch.object(subprocess,"Popen",side_effect=AssertionError("exec not allowed")):
-            bundle=agent.collect_snapshot(self.typed,route_status_path=self.status)
+            bundle=agent.collect_snapshot(self.typed,route_status_path=self.status,route_status_uid=os.getuid() if os.name=="posix" else None)
             agent.write_snapshot(self.typed,bundle)
         view=tm.read_telemetry(self.cfg,now=NOW)
         self.assertEqual(view["snapshot_state"],"fresh")
@@ -283,7 +328,7 @@ class AgentTests(unittest.TestCase):
         for mutation in ({"generated_at":NOW-1000}, {"host":{"password":"QA_SECRET"}}, {"url":"http://x"}):
             self.write_source({**self.data,**mutation})
             with mock.patch.object(agent,"collect_host",return_value=self.host),mock.patch.object(agent.time,"time",return_value=NOW):
-                bundle=agent.collect_snapshot(self.typed,route_status_path=self.status)
+                bundle=agent.collect_snapshot(self.typed,route_status_path=self.status,route_status_uid=os.getuid() if os.name=="posix" else None)
             self.assertEqual(bundle["egresses"],[])
             self.assertEqual(bundle["routes"],[])
             self.assertNotIn("QA_SECRET",json.dumps(bundle))
@@ -300,7 +345,7 @@ class AgentTests(unittest.TestCase):
             with self.assertRaises(tm.TelemetryError):
                 agent.write_snapshot(self.typed,{**data,"egresses":[{"id":"eg","token":"QA_SECRET"}]})
             self.assertEqual(self.output.read_bytes(),original)
-            disabled=tm.TelemetryConfig.from_mapping({**self.cfg,"host_metrics":False})
+            disabled=tm.TelemetryConfig.from_mapping({**self.cfg,"host_metrics":False,"disk_label":None})
             with self.assertRaises(tm.TelemetryError):
                 agent.write_snapshot(disabled,data)
             self.assertEqual(self.output.read_bytes(),original)

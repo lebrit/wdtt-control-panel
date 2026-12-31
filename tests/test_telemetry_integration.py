@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import io
+import os
 import json
 import tempfile
 import time
@@ -22,7 +23,7 @@ SECRET = "QA_NATIVE_PASSWORD_NEVER_FORWARD"
 
 class TelemetryApiTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp = tempfile.TemporaryDirectory(dir=Path.home() if os.name=='posix' else None)
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.config = self.root / "panel.json"
@@ -37,9 +38,10 @@ class TelemetryApiTests(unittest.TestCase):
                     "attached_admin":{"url":"https://127.0.0.1:49199","token_file":str(token),
                                       "cert_sha256":"a"*64,"peer":"vpn.example.invalid:56781"}}
         self.configured = {"enabled":True,"snapshot_path":str(self.snapshot),"host_metrics":True,
-            "max_age_seconds":60,
+            "max_age_seconds":60,"disk_label":"Test volume",
             "egresses":[{"id":"eg","name":"Test Exit","kind":"direct","probe_scope":"egress"}],
             "routes":[{"id":"route","name":PRIVATE_LABEL,"egress_order":["eg"]}]}
+        if os.name == "posix": self.configured["expected_uid"]=os.getuid()
         self.now=int(time.time())
         self.data={"schema_version":1,"generated_at":self.now,
             "host":{"source":"local_agent","scope":"host","observed_at":self.now,"cpu_percent":25.0,
@@ -105,6 +107,7 @@ class TelemetryApiTests(unittest.TestCase):
         self.assertTrue(response[3]["ok"])
         self.assertNotIn(SECRET.encode(),response[2])
         self.assertNotIn(str(self.snapshot).encode(),response[2])
+        self.assertNotIn(self.snapshot.name.encode(),response[2])
         self.assertNotIn(b"127.0.0.1:49199",response[2])
         return response[3]["result"]
 
@@ -149,7 +152,8 @@ class TelemetryApiTests(unittest.TestCase):
             self.assertFalse(cap["capabilities"]["metrics"]["relay_health"])
             self.assertEqual(cap["telemetry"]["capabilities"]["egress_health"]["state"],"known")
             overview=self.result(self.request(panel,prefix+"attached/overview",**credentials))
-            self.assertEqual(overview["telemetry"],view)
+            self.assertEqual(overview["telemetry"]["host"],view["host"])
+            self.assertEqual(overview["telemetry"]["valid_until"],view["valid_until"])
             self.assertEqual(overview["host_metrics"],view["host"])
             self.assertIsNone(overview["tunnel_health"])
             self.assertIsNone(overview["stats"])
@@ -164,7 +168,7 @@ class TelemetryApiTests(unittest.TestCase):
             result=self.result(self.request(panel,"api/v1/attached/telemetry",auth=token,
                 query="snapshot_path=/etc/passwd&url=https%3A%2F%2Fexample.invalid"))
             self.assertEqual(result["snapshot_state"],"fresh")
-            read.assert_called_once_with(self.snapshot,None)
+            read.assert_called_once_with(self.snapshot,self.configured.get("expected_uid"))
         self.assertEqual(self.snapshot.read_bytes(),before)
         self.assertEqual(self.mocks[3].call_count,native_before)
 

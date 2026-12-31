@@ -1850,6 +1850,35 @@
     // qWDTT tunnel health from a connector probe or a selected route.
     let telemetryEnabled = config.telemetry?.enabled === true;
     let telemetryLoading = false, telemetryPaused = false, telemetryGeneration = 0;
+    let telemetryView = null, telemetryClock = null, telemetryExpiry = null;
+    const tClock = () => ({mono:performance.now(), wall:Date.now()});
+    const tEpoch = n => Number.isSafeInteger(n) && n > 0 && n <= 253402300799;
+    function estimatedServerTime() {
+      if (!telemetryClock || !tEpoch(telemetryView?.evaluated_at)) return null;
+      // Anchor to the HTTP request start, not receipt; network time only
+      // expires sooner. Wall elapsed also covers suspended/hidden browsers.
+      const elapsed = Math.max(0,performance.now()-telemetryClock.mono,Date.now()-telemetryClock.wall);
+      return telemetryView.evaluated_at + 1 + elapsed/1000;
+    }
+    function tValid(record, now) {
+      return now != null && tEpoch(record?.valid_until) && now < record.valid_until;
+    }
+    function tRecordState(record, fresh, now) {
+      if (!record) return "unknown";
+      if (record.state === "stale") return "stale";
+      if (!fresh || !tValid(record,now)) return tEpoch(record.observed_at) ? "stale" : "unknown";
+      return Object.hasOwn(tObservation,record.state) ? record.state : "unknown";
+    }
+    function scheduleTelemetryExpiry(now, data) {
+      if (telemetryExpiry != null) clearTimeout(telemetryExpiry);
+      telemetryExpiry = null;
+      if (now == null || data?.snapshot_state !== "fresh") return;
+      const records = [data,data.host,...(Array.isArray(data.egresses)?data.egresses:[]),
+        ...(Array.isArray(data.routes)?data.routes:[])];
+      const deadlines = records.map(item=>item?.valid_until).filter(value=>tEpoch(value)&&value>now);
+      if (deadlines.length) telemetryExpiry = setTimeout(drawTelemetry,
+        Math.max(10,Math.ceil((Math.min(...deadlines)-now)*1000)+10));
+    }
     const tState = {fresh:"Снимок получен", stale:"Снимок устарел", unavailable:"Нет локального снимка",
       invalid:"Снимок отклонён", disabled:"Не включено"};
     const tObservation = {known:"Есть наблюдение", partial:"Часть данных", unknown:"Нет данных", stale:"Устарело"};
@@ -1886,19 +1915,29 @@
       const percent = 100 * metric.used_bytes / metric.total_bytes;
       return tItem(title,tNumber.format(percent)+"%",volume(metric.used_bytes)+" / "+volume(metric.total_bytes),percent);
     }
-    function renderTelemetry(data) {
-      const view = data?.schema_version === 1 && data.mode === "read_only" && data.system_actions === false &&
+    function renderTelemetry(data, clock = tClock()) {
+      telemetryView = data?.schema_version === 1 && data.mode === "read_only" && data.system_actions === false &&
         Object.hasOwn(tState,data.snapshot_state) ? data : null;
-      if (view?.snapshot_state === "disabled") telemetryEnabled = false;
+      telemetryClock = clock;
+      if (telemetryView?.snapshot_state === "disabled") telemetryEnabled = false;
+      drawTelemetry();
+    }
+    function drawTelemetry() {
+      const view = telemetryView, now = estimatedServerTime();
       const section = $("#q-telemetry"), placeholder = $("#q-network-placeholder");
       section.hidden = !telemetryEnabled;
       if (placeholder) {
         placeholder.hidden = telemetryEnabled;
         placeholder.parentElement.classList.toggle("q-grid--telemetry",telemetryEnabled);
       }
-      if (!telemetryEnabled) return;
-      const fresh = view?.snapshot_state === "fresh";
-      $("#q-telemetry-state").textContent = view ? tState[view.snapshot_state] : "Нет данных";
+      if (!telemetryEnabled) {
+        scheduleTelemetryExpiry(null,null);
+        return;
+      }
+      const fresh = view?.snapshot_state === "fresh" && tValid(view,now);
+      const currentState = view?.snapshot_state === "fresh" && !fresh ?
+        (now != null && tEpoch(view.valid_until) ? "stale" : "invalid") : view?.snapshot_state;
+      $("#q-telemetry-state").textContent = tState[currentState] || "Нет данных";
       $("#q-telemetry-time").textContent = view?.generated_at ?
         "Снимок: "+tTimestamp(view.generated_at) : "Нет подтверждённого времени снимка";
       const cap = view?.capabilities || config.telemetry?.capabilities || {};
@@ -1906,10 +1945,11 @@
       const hostSection = $("#q-telemetry-host");
       hostSection.hidden = cap.host_metrics?.supported !== true;
       if (!hostSection.hidden) {
-        const hostKnown = fresh && (host?.state === "known" || host?.state === "partial");
+        const hostState = tRecordState(host,fresh,now);
+        const hostKnown = hostState === "known" || hostState === "partial";
         $("#q-telemetry-scope").textContent = host?.scope === "host" ? "Ресурсы хоста" :
           host?.scope === "agent_environment" ? "Ресурсы среды агента" : "Ресурсы — область неизвестна";
-        $("#q-telemetry-host-time").textContent = (tObservation[host?.state] || "Нет данных") + " · " +
+        $("#q-telemetry-host-time").textContent = (tObservation[hostState] || "Нет данных") + " · " +
           tTimestamp(host?.observed_at);
         const cpu = host?.cpu_percent;
         const cpuKnown = hostKnown && typeof cpu === "number" && Number.isFinite(cpu) && cpu >= 0 && cpu <= 100;
@@ -1925,12 +1965,13 @@
       const egressItems = egresses.map(item => {
         const scope = item.probe_scope === "egress" ? "Проверка выхода" :
           item.probe_scope === "connector" ? "Только соединитель" : "Область неизвестна";
-        const known = fresh && item.state === "known" && ["up","down"].includes(item.health);
+        const itemState = tRecordState(item,fresh,now);
+        const known = itemState === "known" && ["up","down"].includes(item.health);
         const up = known && item.health === "up";
         const latency = up && typeof item.latency_ms === "number" && Number.isFinite(item.latency_ms) &&
           item.latency_ms >= 0 && item.latency_ms <= 60000 ? " · "+tNumber.format(item.latency_ms)+" мс" : "";
         const health = known ? (up ? "Проверка успешна" : "Проверка не прошла") :
-          (item.state === "stale" ? "Устарело" : "Нет данных");
+          (itemState === "stale" ? "Устарело" : "Нет данных");
         return tItem(item.name || "Выход",health+latency,
           scope+" · "+tTimestamp(item.observed_at)+(known && !up && tReason[item.reason_code] ? " · "+tReason[item.reason_code] : ""),
           null,known && !up);
@@ -1942,11 +1983,12 @@
       $("#q-telemetry-routes").hidden = cap.route_selection?.supported !== true;
       const routeItems = routes.map(item => {
         const selected = names.get(item.selected_egress_id);
-        const known = fresh && item.state === "known";
+        const itemState = tRecordState(item,fresh,now);
+        const known = itemState === "known";
         const selection = known && item.fallback_state === "no_egress" ? "Нет выбранного выхода" :
           known && selected && item.fallback_state === "primary" ? "Основной — "+selected :
           known && selected && item.fallback_state === "fallback" ? "Резерв — "+selected :
-          item.state === "stale" ? "Устарело" : "Нет данных";
+          itemState === "stale" ? "Устарело" : "Нет данных";
         const order = Array.isArray(item.egress_order) ? item.egress_order.map(id=>names.get(id)||"Выход").join(" → ") : "";
         const reason = known ? tReason[item.reason_code] : "";
         return tItem(item.name || "Маршрут",selection,
@@ -1954,14 +1996,15 @@
       });
       $("#q-telemetry-route-list").replaceChildren(...(routeItems.length ? routeItems :
         [tNode("small","Нет наблюдения селектора")]));
+      scheduleTelemetryExpiry(now,view);
     }
     async function refreshTelemetry() {
       if (!telemetryEnabled || telemetryLoading || telemetryPaused || $("#q-refresh").disabled) return;
       telemetryLoading = true;
-      const request = ++telemetryGeneration;
+      const request = ++telemetryGeneration, started = tClock();
       try {
         const view = await attachedRequest("telemetry");
-        if (request === telemetryGeneration) renderTelemetry(view);
+        if (request === telemetryGeneration) renderTelemetry(view,started);
       } catch (_) {
         if (request === telemetryGeneration) { telemetryPaused = true; renderTelemetry(null); }
       } finally { telemetryLoading = false; }
@@ -2117,6 +2160,7 @@
       if (manual) telemetryPaused = false;
       ++telemetryGeneration; // supersede any older independent snapshot read
       let receivedOverview = false;
+      const telemetryStarted = tClock();
       try {
         const overview = await attachedRequest("overview");
         const rights = overview.deployment?.capabilities;
@@ -2124,7 +2168,7 @@
             !rights.users || typeof rights.users !== "object" || Array.isArray(rights.users)) throw new Error("Unconfirmed capabilities");
         // Valid attached mode may have a failed native API and independent local telemetry.
         // Do not display or keep polling observations from a malformed deployment envelope.
-        renderTelemetry(overview.telemetry);
+        renderTelemetry(overview.telemetry,telemetryStarted);
         receivedOverview = true;
         if (overview.admin_api_reachable !== true) {
           pause(connectionError(overview.admin_api_error_code),
@@ -2467,7 +2511,10 @@ ${names.join(", ")}`)) return;
     window.addEventListener("hashchange", route);
     document.addEventListener("visibilitychange", () => {
       if (document.hidden && modal.open && !content.querySelector("form")) close();
-      if (!document.hidden) { if (paused || modal.open || saving) refreshTelemetry(); else refresh(); }
+      if (!document.hidden) {
+        drawTelemetry(); // expire immediately on resume, before any HTTP request
+        if (paused || modal.open || saving) refreshTelemetry(); else refresh();
+      }
     });
     route();
     renderTelemetry(null);

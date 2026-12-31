@@ -33,7 +33,7 @@ PROBE_REASONS = frozenset({"timeout", "transport_error", "tls_error", "auth_erro
                            "probe_failed", "not_checked", "unknown"})
 SELECTOR_REASONS = frozenset({"normal", "health_failover", "manual",
                               "no_healthy_egress", "unknown"})
-ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}\Z")
+ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}\Z")
 State = Literal["known", "partial", "unknown", "stale"]
 SnapshotState = Literal["fresh", "stale", "disabled", "unavailable", "invalid"]
 ProbeState = Literal["up", "down", "unknown"]
@@ -57,6 +57,7 @@ class ResourcePair(TypedDict):
 class HostView(TypedDict):
     state: State
     observed_at: int | None
+    valid_until: int | None
     source: Literal["local_agent"] | None
     scope: Literal["host", "agent_environment"] | None
     cpu_percent: float | None
@@ -73,6 +74,7 @@ class EgressView(TypedDict):
     state: State
     health: ProbeState
     observed_at: int | None
+    valid_until: int | None
     latency_ms: float | None
     reason_code: str | None
     source: Literal["supervised_probe"] | None
@@ -86,6 +88,7 @@ class RouteView(TypedDict):
     selected_egress_id: str | None
     fallback_state: FallbackState
     observed_at: int | None
+    valid_until: int | None
     reason_code: str | None
     source: Literal["supervised_selector"] | None
 
@@ -95,6 +98,8 @@ class TelemetryView(TypedDict):
     mode: Literal["read_only"]
     snapshot_state: SnapshotState
     generated_at: int | None
+    evaluated_at: int | None
+    valid_until: int | None
     capabilities: dict[str, Capability]
     host: HostView
     egresses: list[EgressView]
@@ -156,7 +161,7 @@ def safe_label(value: Any) -> str:
     # upstream free-form errors; permit normal localized human-readable names.
     if not isinstance(value, str) or not 1 <= len(value) <= 64:
         fail()
-    if not all(c.isalnum() or c in " -_.()" for c in value) or not value.strip():
+    if not all(c.isalnum() or c in " -_()" for c in value) or not value.strip():
         fail()
     return value.strip()
 
@@ -164,8 +169,12 @@ def safe_label(value: Any) -> str:
 def path_value(value: Any) -> Path:
     if not isinstance(value, str) or len(value) > 1024 or "\x00" in value:
         fail("invalid_config")
+    # No UNC/network share or Windows device namespace. Paths are local
+    # operator-owned filesystem paths, never user- or URL-derived.
+    if value.startswith(("\\\\", "//")):
+        fail("invalid_config")
     path = Path(value)
-    if not path.is_absolute():
+    if not path.is_absolute() or ".." in path.parts:
         fail("invalid_config")
     return path
 
@@ -183,6 +192,7 @@ class TelemetryConfig:
     expected_uid: int | None = None
     max_age_seconds: int = 120
     host_metrics: bool = False
+    disk_label: str | None = None
     egresses: tuple[EgressSpec, ...] = ()
     routes: tuple[RouteSpec, ...] = ()
 
@@ -191,7 +201,7 @@ class TelemetryConfig:
         if config is None:
             return cls()
         data = obj(config, {"enabled", "snapshot_path", "expected_uid", "max_age_seconds",
-                            "host_metrics", "egresses", "routes"})
+                            "host_metrics", "disk_label", "egresses", "routes"})
         enabled = data.get("enabled", False)
         host = data.get("host_metrics", False)
         if type(enabled) is not bool or type(host) is not bool:
@@ -203,6 +213,11 @@ class TelemetryConfig:
         uid = data.get("expected_uid")
         if uid is not None:
             uid = int_range(uid, 0, 2**32-1)
+        if os.name == "posix" and uid is None:
+            fail("invalid_config")
+        disk_label = None if data.get("disk_label") is None else safe_label(data["disk_label"])
+        if disk_label is not None and not host:
+            fail("invalid_config")
         max_age = int_range(data.get("max_age_seconds", 120), 5, 3600)
         egresses: list[EgressSpec] = []
         ids: set[str] = set()
@@ -227,7 +242,7 @@ class TelemetryConfig:
             if not order or len(order) != len(set(order)) or not set(order) <= ids:
                 fail("invalid_config")
             routes.append(RouteSpec(id_, safe_label(entry["name"]), order))
-        return cls(True, path, uid, max_age, host, tuple(egresses), tuple(routes))
+        return cls(True, path, uid, max_age, host, disk_label, tuple(egresses), tuple(routes))
 
 
 def strict_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -256,29 +271,67 @@ def _regular_stat(info: os.stat_result, expected_uid: int | None) -> None:
     if not stat.S_ISREG(info.st_mode):
         fail("unavailable")
     if os.name == "posix":
+        if expected_uid is None or info.st_uid != expected_uid:
+            fail("unavailable")
         if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             fail("unavailable")
-        if expected_uid is not None and info.st_uid != expected_uid:
-            fail("unavailable")
+
+
+def _secure_parent_fd(path: Path, expected_uid: int | None) -> int:
+    """Open canonical POSIX parent using descriptor-relative no-follow walk.
+
+    Every ancestor is root or trusted producer owned; none are shared-writable.
+    The final containing directory is owner/group accessible only. A trusted
+    operator must create it with 0700 or 0750; shared /tmp is not a valid source.
+    """
+    if os.name != "posix" or expected_uid is None or path.anchor != "/" or ".." in path.parts:
+        fail("unavailable")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", flags)
+    try:
+        # Validate root too, then descend one name at a time; no path races
+        # through substitutions of untrusted directory entries or symlinks.
+        def verify(info: os.stat_result, *, final: bool) -> None:
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, expected_uid):
+                fail("unavailable")
+            if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH) or (final and info.st_mode & 0o007):
+                fail("unavailable")
+        parts = path.parts[1:-1]
+        verify(os.fstat(fd), final=not parts)
+        for index, part in enumerate(parts):
+            next_fd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+            verify(os.fstat(fd), final=index == len(parts)-1)
+        result = fd
+        fd = -1
+        return result
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def _read_local_bytes(path: Path, expected_uid: int | None = None) -> bytes:
-    """Bounded local regular-file read. No URL/redirect, FIFO or symlink."""
+    """Bounded local regular-file read; POSIX path-descriptor trust chain."""
+    path_value(str(path))
+    parent_fd = None
     try:
-        before = path.lstat()
-        _regular_stat(before, expected_uid)
-        if getattr(before, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
-            fail("unavailable")
-        if not 0 < before.st_size <= MAX_SNAPSHOT_BYTES:
-            fail()
         flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-        fd = os.open(path, flags)
+        if os.name == "posix":
+            parent_fd = _secure_parent_fd(path, expected_uid)
+            fd = os.open(path.name, flags, dir_fd=parent_fd)
+        else:
+            # Windows local-only operator ACLs are required; reject UNC,
+            # symlink/reparse leaf and validate the opened file identity.
+            before = path.lstat()
+            _regular_stat(before, expected_uid)
+            if getattr(before, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+                fail("unavailable")
+            fd = os.open(path, flags)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
             _regular_stat(info, expected_uid)
-            # Atomic producer replace racing this reader: a retry next poll,
-            # never follow a changed path or return mismatched observations.
-            if (info.st_ino, info.st_dev) != (before.st_ino, before.st_dev):
+            if os.name != "posix" and (info.st_ino, info.st_dev) != (before.st_ino, before.st_dev):
                 fail("unavailable")
             if not 0 < info.st_size <= MAX_SNAPSHOT_BYTES:
                 fail()
@@ -286,6 +339,9 @@ def _read_local_bytes(path: Path, expected_uid: int | None = None) -> bytes:
         return raw
     except OSError:
         fail("unavailable")
+    finally:
+        if parent_fd is not None:
+            os.close(parent_fd)
     raise AssertionError("unreachable")
 
 
@@ -304,24 +360,31 @@ def _fresh(stamp: int, generated: int, now: int, max_age: int) -> bool:
     # Per-observation timestamp must not be newer than the bundle.
     if stamp > generated + FUTURE_SKEW:
         fail()
-    return now - stamp <= max_age and now - generated <= max_age
+    return now < _deadline(stamp, generated, max_age)
 
 
-def empty_host(state: State = "unknown", observed_at: int | None = None) -> HostView:
-    return {"state": state, "observed_at": observed_at, "source": None, "scope": None,
+def _deadline(stamp: int, generated: int, max_age: int) -> int:
+    return min(MAX_TIME, min(stamp, generated) + max_age)
+
+
+def empty_host(state: State = "unknown", observed_at: int | None = None,
+               valid_until: int | None = None) -> HostView:
+    return {"state": state, "observed_at": observed_at, "valid_until": valid_until, "source": None, "scope": None,
             "cpu_percent": None, "memory": None, "disk": None, "disk_label": None}
 
 
-def empty_egress(spec: EgressSpec, state: State = "unknown", observed_at: int | None = None) -> EgressView:
+def empty_egress(spec: EgressSpec, state: State = "unknown", observed_at: int | None = None,
+                 valid_until: int | None = None) -> EgressView:
     return {"id": spec.id, "name": spec.name, "kind": spec.kind, "probe_scope": spec.probe_scope,
-            "state": state, "health": "unknown", "observed_at": observed_at, "latency_ms": None,
+            "state": state, "health": "unknown", "observed_at": observed_at, "valid_until": valid_until, "latency_ms": None,
             "reason_code": None, "source": None}
 
 
-def empty_route(spec: RouteSpec, state: State = "unknown", observed_at: int | None = None) -> RouteView:
+def empty_route(spec: RouteSpec, state: State = "unknown", observed_at: int | None = None,
+                valid_until: int | None = None) -> RouteView:
     return {"id": spec.id, "name": spec.name, "egress_order": list(spec.egress_order),
             "state": state, "selected_egress_id": None, "fallback_state": "unknown",
-            "observed_at": observed_at, "reason_code": None, "source": None}
+            "observed_at": observed_at, "valid_until": valid_until, "reason_code": None, "source": None}
 
 
 def _resource(value: Any) -> ResourcePair | None:
@@ -347,14 +410,17 @@ def _host(data: Any, generated: int, now: int, config: TelemetryConfig) -> HostV
     cpu = None if row.get("cpu_percent") is None else number(row["cpu_percent"], 0, 100)
     memory = _resource(row.get("memory"))
     disk = _resource(row.get("disk"))
-    disk_label = None if row.get("disk_label") is None else safe_label(row["disk_label"])
-    if disk is None and disk_label is not None:
+    # Labels in the view originate in the operator allowlist, not the
+    # producer's free text. Reject any unexpected/mismatched label.
+    supplied_label = row.get("disk_label")
+    if supplied_label is not None and (disk is None or supplied_label != config.disk_label):
         fail()
+    disk_label = config.disk_label if disk is not None else None
     if not _fresh(stamp, generated, now, config.max_age_seconds):
-        return empty_host("stale", stamp)
+        return empty_host("stale", stamp, _deadline(stamp, generated, config.max_age_seconds))
     known = sum(v is not None for v in (cpu, memory, disk))
     return {"state": "known" if known == 3 else "partial" if known else "unknown",
-            "observed_at": stamp, "source": "local_agent", "scope": scope,
+            "observed_at": stamp, "valid_until": _deadline(stamp, generated, config.max_age_seconds), "source": "local_agent", "scope": scope,
             "cpu_percent": cpu, "memory": memory, "disk": disk, "disk_label": disk_label}
 
 
@@ -372,10 +438,11 @@ def _egress(data: Any, spec: EgressSpec, generated: int, now: int, config: Telem
     if health == "up" and reason is not None:
         fail()
     if not _fresh(stamp, generated, now, config.max_age_seconds):
-        return empty_egress(spec, "stale", stamp)
+        return empty_egress(spec, "stale", stamp, _deadline(stamp, generated, config.max_age_seconds))
     return {"id": spec.id, "name": spec.name, "kind": spec.kind, "probe_scope": spec.probe_scope,
             "state": "known" if health != "unknown" else "unknown", "health": health,
-            "observed_at": stamp, "latency_ms": latency, "reason_code": reason, "source": "supervised_probe"}
+            "observed_at": stamp, "valid_until": _deadline(stamp, generated, config.max_age_seconds),
+            "latency_ms": latency, "reason_code": reason, "source": "supervised_probe"}
 
 
 def _route(data: Any, spec: RouteSpec, generated: int, now: int, config: TelemetryConfig) -> RouteView:
@@ -391,7 +458,7 @@ def _route(data: Any, spec: RouteSpec, generated: int, now: int, config: Telemet
         if selected not in spec.egress_order or reason == "no_healthy_egress":
             fail()
     if not _fresh(stamp, generated, now, config.max_age_seconds):
-        return empty_route(spec, "stale", stamp)
+        return empty_route(spec, "stale", stamp, _deadline(stamp, generated, config.max_age_seconds))
     fallback: FallbackState
     if selected is None:
         fallback = "no_egress" if reason == "no_healthy_egress" else "unknown"
@@ -400,6 +467,7 @@ def _route(data: Any, spec: RouteSpec, generated: int, now: int, config: Telemet
     return {"id": spec.id, "name": spec.name, "egress_order": list(spec.egress_order),
             "state": "unknown" if fallback == "unknown" else "known",
             "selected_egress_id": selected, "fallback_state": fallback, "observed_at": stamp,
+            "valid_until": _deadline(stamp, generated, config.max_age_seconds),
             "reason_code": reason, "source": "supervised_selector"}
 
 
@@ -443,9 +511,11 @@ def _capabilities(config: TelemetryConfig, host: HostView, egresses: list[Egress
 
 
 def _assemble(config: TelemetryConfig, snapshot_state: SnapshotState, generated_at: int | None,
-              host: HostView, egresses: list[EgressView], routes: list[RouteView]) -> TelemetryView:
+              host: HostView, egresses: list[EgressView], routes: list[RouteView],
+              evaluated_at: int | None = None, valid_until: int | None = None) -> TelemetryView:
     return {"schema_version": SCHEMA_VERSION, "mode": "read_only", "snapshot_state": snapshot_state,
-            "generated_at": generated_at, "capabilities": _capabilities(config, host, egresses, routes),
+            "generated_at": generated_at, "evaluated_at": evaluated_at, "valid_until": valid_until,
+            "capabilities": _capabilities(config, host, egresses, routes),
             "host": host, "egresses": egresses, "routes": routes, "system_actions": False}
 
 
@@ -468,8 +538,9 @@ def render_snapshot(config: TelemetryConfig, data: dict[str, Any], now: int) -> 
                 for s in config.egresses]
     routes = [_route(route_data[s.id], s, generated, now, config) if s.id in route_data else empty_route(s)
               for s in config.routes]
-    state: SnapshotState = "fresh" if now - generated <= config.max_age_seconds else "stale"
-    return _assemble(config, state, generated, host, egresses, routes)
+    deadline = _deadline(generated, generated, config.max_age_seconds)
+    state: SnapshotState = "fresh" if now < deadline else "stale"
+    return _assemble(config, state, generated, host, egresses, routes, now, deadline)
 
 
 class TelemetryAdapter:

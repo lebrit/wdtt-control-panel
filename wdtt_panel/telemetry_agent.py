@@ -18,7 +18,7 @@ from typing import Any, Mapping
 
 from .telemetry import (
     MAX_BYTES, MAX_SNAPSHOT_BYTES, SCHEMA_VERSION, TelemetryConfig, TelemetryError,
-    _read_local_bytes, choice, fail, int_range, number, obj, path_value, read_local_snapshot,
+    _read_local_bytes, _secure_parent_fd, choice, fail, int_range, number, obj, path_value, read_local_snapshot,
     render_snapshot, safe_label, strict_pairs, SCOPES,
 )
 
@@ -147,9 +147,13 @@ def collect_snapshot(config: TelemetryConfig, *, scope: str = "agent_environment
     if not config.enabled or config.snapshot_path is None:
         fail("disabled")
     if route_status_path is not None:
-        if not route_status_path.is_absolute() or route_status_path.resolve() == config.snapshot_path.resolve():
+        if (not route_status_path.is_absolute() or route_status_path.resolve() == config.snapshot_path.resolve()
+                or (os.name == "posix" and route_status_uid is None)):
             fail("invalid_config")
-    host = collect_host(scope=scope, disk_path=disk_path, disk_label=disk_label, interval=interval) if config.host_metrics else None
+    if disk_label is not None and safe_label(disk_label) != config.disk_label:
+        fail("invalid_config")
+    host = collect_host(scope=scope, disk_path=disk_path, disk_label=config.disk_label,
+                        interval=interval) if config.host_metrics else None
     now = int(time.time())
     egresses, routes = _route_status(config, route_status_path, route_status_uid, now)
     data = {"schema_version": SCHEMA_VERSION, "generated_at": now,
@@ -173,6 +177,9 @@ def write_snapshot(config: TelemetryConfig, data: dict[str, Any]) -> None:
         fail()
     parent = path.parent
     try:
+        if os.name == "posix":
+            fd = _secure_parent_fd(path, config.expected_uid)
+            os.close(fd)
         # Directory creation/permissions are a deployment concern, not a Web or
         # agent side effect. Reject existing symlink target or non-regular file.
         if parent.is_symlink() or not parent.is_dir():
@@ -222,11 +229,14 @@ def run_once(settings: Mapping[str, Any]) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True, help="Operator-owned local JSON settings file")
+    parser.add_argument("--config-owner-uid", type=int, default=0,
+                        help="Trusted POSIX owner of protected config file (default root)")
     args = parser.parse_args()
     try:
         if not args.config.is_absolute():
             fail("invalid_config")
-        raw = _read_local_bytes(args.config)
+        uid = int_range(args.config_owner_uid, 0, 2**32-1) if os.name == "posix" else None
+        raw = _read_local_bytes(args.config, uid)
         settings = json.loads(raw.decode("utf-8"), object_pairs_hook=strict_pairs,
                               parse_constant=lambda _value: fail())
         bundle = run_once(settings)

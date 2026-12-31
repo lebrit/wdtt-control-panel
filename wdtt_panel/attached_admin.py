@@ -366,8 +366,8 @@ class AttachedAdmin:
             result["telemetry"] = {
                 "enabled": True, "schema_version": telemetry["schema_version"],
                 "snapshot_state": telemetry["snapshot_state"],
-                "generated_at": telemetry["generated_at"],
-                "capabilities": telemetry["capabilities"],
+                "generated_at": telemetry["generated_at"], "evaluated_at": telemetry["evaluated_at"],
+                "valid_until": telemetry["valid_until"], "capabilities": telemetry["capabilities"],
             }
             # Do NOT infer native tunnel/relay health from local connector
             # or egress observations. Those live only in the new contract.

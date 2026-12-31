@@ -119,6 +119,21 @@ async function run(){
     await page.waitForSelector("#q-api.q-ok");
     assert.equal(await page.locator("#q-telemetry-state").textContent(),"Снимок получен");
 
+    // Per-observation remaining age is only five seconds, below the
+    // normal 30s polling interval. The local deadline must clear values
+    // without an additional server call, while the top-level bundle is fresh.
+    await service.command("near-expiry");
+    await page.click("#q-refresh");
+    await page.waitForSelector("#q-refresh:enabled");
+    assert.equal(await page.locator("#q-telemetry-state").textContent(),"Снимок получен");
+    assert.equal(await page.locator("#q-telemetry-resources progress").count(),3);
+    const deadlineRequests=routes.length;
+    await page.waitForFunction(()=>document.querySelectorAll("#q-telemetry-resources progress").length===0,{},{timeout:7000});
+    assert.equal(await page.locator("#q-telemetry-state").textContent(),"Снимок получен");
+    assert.equal(await page.locator("#q-telemetry-route-list b").textContent(),"Устарело");
+    assert(!(await page.locator("#q-telemetry-egress-list").textContent()).includes("34,5 мс"));
+    assert.equal(routes.length,deadlineRequests,"expiry must not wait for/prompt network polling");
+
     await service.command("stale");
     await page.click("#q-refresh");
     await page.waitForFunction(()=>document.querySelector("#q-telemetry-state").textContent==="Снимок устарел");
@@ -145,7 +160,7 @@ async function run(){
     assert.equal(external.length,0);assert.equal(errors.length,0);
     await context.close();
     console.log(JSON.stringify({passed:true,stock_unchanged:true,real_wsgi_fixture:true,
-      viewports:[1440,390,360],host_metrics:true,selector_fallback:true,stale_nulls:true,
+      viewports:[1440,390,360],host_metrics:true,selector_fallback:true,stale_nulls:true,local_deadline_without_poll:true,
       native_failure_independent_poll:true,malformed_envelope_fail_closed:true,api_mutations:0,external_requests:0,page_errors:0}));
   }finally{if(service)await service.stop();await browser.close()}
 }

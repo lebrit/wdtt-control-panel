@@ -22,14 +22,14 @@ result = read_telemetry(operator_config.get("telemetry"))
 
 Результат всегда schema_version=1, mode=read_only, system_actions=false:
 
-- `snapshot_state`: disabled / unavailable / invalid / stale / fresh. Последние два означают валидный документ, а не здоровье сервера. `generated_at` — Unix timestamp, UTC, или null. Свежий документ может содержать неизвестные показатели.
+- `snapshot_state`: disabled / unavailable / invalid / stale / fresh. Последние два означают валидный документ, а не здоровье сервера. `generated_at` — Unix timestamp, UTC, или null. `evaluated_at` — время оценки на сервере; `valid_until` — срок доверия к снимку. Каждый host/egress/route также имеет свой `valid_until`, не позднее срока снимка; граница срока означает stale. Свежий документ может содержать неизвестные показатели.
 - `capabilities` содержит `host_metrics`, `connector_health`, `egress_health`, `route_selection` с независимыми `supported` (включено/настроено) и `state` (known / partial / unknown / stale). Не переносить supported в UI как «работает».
-- `host`: `state, observed_at, source, scope, cpu_percent, memory, disk, disk_label`. Поля memory/disk — `{total_bytes,used_bytes}` либо null. `scope=agent_environment` означает среду, где запущен агент, не подтверждённый физический хост. `scope=host` допустим только если агент действительно запускается с видимостью счётчиков хоста. Диск — конкретный том, не сумма дисков. CPU — доля занятых тактов за интервал измерения, не накопление.
-- `egresses[]`: фиксированные operator-config `id, name, kind, probe_scope`; наблюдения `state, health, observed_at, latency_ms, reason_code, source`. `probe_scope=connector` означает проверку доступности соединителя, не выхода в интернет, страны IP или маршрута. `probe_scope=egress` разрешён только источнику, действительно проверившему нужный выход. `health=up/down/unknown`; latency_ms допустима только при up, отсутствие задержки = null. Ошибка — только код из фиксированного enum, не текст из чужого сервиса.
-- `routes[]`: `id,name,egress_order,state,selected_egress_id,fallback_state,observed_at,reason_code,source`. `primary/fallback` определяется фактическим подтверждённым выбором селектора относительно заданного порядка, а не состоянием probes. `no_egress` только если селектор **явно** сообщил no_healthy_egress. Независимые состояния выбора и здоровья показывать раздельно: выбранный резерв может иметь устаревшую диагностику. При manual не подписывать «автоматически переключился».
-- null/unknown/stale показывать «нет подтверждённых данных», не ноль, не зелёный статус и не активную линию на графике. Реальный ноль CPU/latency/bytes отличается от null. Для stale можно показывать время наблюдения, но не старое значение как актуальное. Исторический график вне контракта.
+- `host`: `state, observed_at, valid_until, source, scope, cpu_percent, memory, disk, disk_label`. Поля memory/disk — `{total_bytes,used_bytes}` либо null. `scope=agent_environment` означает среду, где запущен агент, не подтверждённый физический хост. `scope=host` допустим только если агент действительно запускается с видимостью счётчиков хоста. Диск — конкретный том, не сумма дисков. CPU — доля занятых тактов за интервал измерения, не накопление.
+- `egresses[]`: фиксированные operator-config `id, name, kind, probe_scope`; наблюдения `state, health, observed_at, valid_until, latency_ms, reason_code, source`. `probe_scope=connector` означает проверку доступности соединителя, не выхода в интернет, страны IP или маршрута. `probe_scope=egress` разрешён только источнику, действительно проверившему нужный выход. `health=up/down/unknown`; latency_ms допустима только при up, отсутствие задержки = null. Ошибка — только код из фиксированного enum, не текст из чужого сервиса.
+- `routes[]`: `id,name,egress_order,state,selected_egress_id,fallback_state,observed_at,valid_until,reason_code,source`. `primary/fallback` определяется фактическим подтверждённым выбором селектора относительно заданного порядка, а не состоянием probes. `no_egress` только если селектор **явно** сообщил no_healthy_egress. Независимые состояния выбора и здоровья показывать раздельно: выбранный резерв может иметь устаревшую диагностику. При manual не подписывать «автоматически переключился».
+- null/unknown/stale показывать «нет подтверждённых данных», не ноль, не зелёный статус и не активную линию на графике. Реальный ноль CPU/latency/bytes отличается от null. Для stale можно показывать время наблюдения, но не старое значение как актуальное. Браузер отсчитывает deadline по evaluated_at + консервативному elapsed с начала HTTP-запроса (monotonic и wall clock для скрытой страницы, с запасом на округление секунд), очищает отдельно истёкшие наблюдения прямо в срок, не ждёт очередного poll. При возврате на видимую страницу проверяет deadline до нового запроса. Исторический график вне контракта.
 
-Идентификаторы ограничены 48 символами, названия 64 символами, максимум 64 выходов и 64 маршрутов; только настроенные идентификаторы. Нет произвольных полей, динамических URL или прямого проброса внешнего ответа.
+Идентификаторы ограничены 48 символами, названия 64 символами, максимум 64 выходов и 64 маршрутов; только настроенные идентификаторы. Нет произвольных полей, динамических URL или прямого проброса внешнего ответа. ID/name/disk_label — нейтральные operator labels без точек, URL-разделителей и IP/domain-like текста; disk_label берётся только из конфигурации, несовпадающий label producer отклоняется.
 
 ## Операторская конфигурация
 
@@ -42,6 +42,7 @@ result = read_telemetry(operator_config.get("telemetry"))
   "expected_uid": 1001,
   "max_age_seconds": 120,
   "host_metrics": true,
+  "disk_label": "Системный том",
   "egresses": [
     {"id": "main", "name": "Основной выход", "kind": "hysteria2", "probe_scope": "egress"},
     {"id": "secondary", "name": "Резерв", "kind": "wireguard", "probe_scope": "egress"},
@@ -53,9 +54,9 @@ result = read_telemetry(operator_config.get("telemetry"))
 }
 ```
 
-UID в примере условный: на Linux установить фактический UID отдельного производителя результата. В Windows POSIX UID/mode не проверяются; защита через ACL, доверенный локальный каталог. Допустимые kind: direct, vless, hysteria2, wireguard, warp, shadowsocks, socks, http, custom. Порядок задаётся внешним управляемым режимом/оператором и **не применяется** этим модулем.
+UID в примере условный: на POSIX обязательно установить фактический UID доверенного производителя результата. В Windows POSIX UID/mode не проверяются; защита через ACL, доверенный локальный каталог. Допустимые kind: direct, vless, hysteria2, wireguard, warp, shadowsocks, socks, http, custom. Порядок задаётся внешним управляемым режимом/оператором и **не применяется** этим модулем.
 
-Разместить snapshot в защищённом локальном каталоге, который пишет только агент/привилегия отдельного пользователя, Web имеет лишь чтение (например 0640 файл, setgid-каталог с подходящей группой). Защитить также родительский каталог/путь и operator config от записи Web и клиентов. Не давать агенту права на конфигурацию Xray, 3x-ui, nginx, units, qWDTT secrets. Отдельный пользователь, без CAP_NET_ADMIN/Network capabilities. Модуль проверяет regular file, не следует leaf symlink/reparse point, не блокируется на FIFO, проверяет размер ≤128 KiB, строгий UTF-8/JSON, дубликаты ключей и NaN, optional POSIX UID и отсутствие group/other write. Это защита в глубину, а не замена ACL или supervisor.
+Разместить snapshot в защищённом локальном каталоге, который пишет только агент/привилегия отдельного пользователя, Web имеет лишь чтение (например 0640 файл, setgid-каталог с подходящей группой). Защитить также родительский каталог/путь и operator config от записи Web и клиентов. Не давать агенту права на конфигурацию Xray, 3x-ui, nginx, units, qWDTT secrets. Отдельный пользователь, без CAP_NET_ADMIN/Network capabilities. На POSIX модуль проходит канонический путь по дескрипторам с O_DIRECTORY/O_NOFOLLOW от корня: все предки — root или доверенного UID, ни один не допускает group/other write, последний каталог приватный 0700/0750; shared /tmp и symlink-предки отклоняются. Сам файл regular, точный trusted UID, без group/other write; FIFO не блокирует чтение. В Windows UNC/share и device namespace запрещены, leaf symlink/reparse point отклоняется; использовать только локальный защищённый ACL-каталог (не сетевой mapped drive). Размер ≤128 KiB, строгий UTF-8/JSON, дубликаты ключей и NaN отклоняются. Это защита в глубину, а не замена ACL или supervisor.
 
 ## Производитель
 
@@ -65,12 +66,12 @@ UID в примере условный: на Linux установить факт
 python3 -m wdtt_panel.telemetry_agent --config /etc/wdtt-telemetry/agent.json
 ```
 
-Этот config содержит `telemetry` (секция выше) плюс допустимые поля:
+Сам agent.json на POSIX читается только из защищённого каталога, с проверкой ожидаемого UID (по умолчанию root; `--config-owner-uid` явно фиксирует иной доверенный UID). Этот config содержит `telemetry` (секция выше) плюс допустимые поля:
 
 - scope: agent_environment (default) либо host, если проверено реальное окружение;
-- disk_path: абсолютный локальный путь существующего тома; disk_label: краткое публичное название тома. Пути не возвращаются UI;
+- disk_path: абсолютный локальный путь существующего тома; disk_label: только заранее указанное `telemetry.disk_label` (внешний аргумент агента, если оставлен, обязан совпадать). Пути не возвращаются UI;
 - cpu_sample_seconds: 0.05..1 (по умолчанию 0.2 секунды), CPU delta из Linux /proc/stat. MemTotal и MemAvailable из /proc/meminfo; если отсутствуют — null. На Windows без /proc CPU/RAM не выдумываются; disk_usage остаётся реальным локальным счётчиком.
-- route_status_path: отдельный, явно настроенный абсолютный путь к локальному экспорту supervised health checks/selector (не тот же файл, что output). route_status_uid опционально фиксирует UID источника. Ни URL, ни произвольной команды для проверки не существует.
+- route_status_path: отдельный, явно настроенный абсолютный путь к локальному экспорту supervised health checks/selector (не тот же файл, что output). На POSIX при route_status_path обязательно указать route_status_uid источника и защищённый каталог; на Windows ACL локального источника должен быть проверен оператором. Ни URL, ни произвольной команды для проверки не существует.
 
 Тело входного status-файла (fixture, числа не текущие):
 
@@ -100,6 +101,6 @@ Collector пишет новый snapshot атомарно с fsync/replace, не
 python3 -B -m unittest discover -s tests -p 'test_telemetry*.py' -v
 ```
 
-Локальные unit/mock проверки изолируют сетевые и subprocess calls, проверяют данные/age, корректность CPU delta и RAM, атомарность, запрет URL/секретных полей/дубликатов, symlink, отсутствие выдуманной маршрутизации, сохранение исходных timestamps. POSIX проверки UID/mode/FIFO требуют Linux; отдельно проверить supervisor, реальную egress пробу и production route selection после разрешения. Модуль не доказывает работоспособность конкретного VPS.
+Локальные unit/mock проверки изолируют сетевые и subprocess calls, проверяют данные/age, корректность CPU delta и RAM, атомарность, запрет URL/секретных полей/дубликатов, symlink, отсутствие выдуманной маршрутизации, сохранение исходных timestamps. POSIX проверки UID/mode/FIFO требуют Linux, размещать тестовые fixtures в приватном домашнем каталоге, не shared /tmp. Отдельно проверить supervisor, реальную egress пробу и production route selection после разрешения. Модуль не доказывает работоспособность конкретного VPS.
 
-Локальный browser smoke использует настоящий WSGI auth и синтетический native boundary, не VPS: `node tests/telemetry_browser.cjs`. Требуются локальный playwright/playwright-core и Chromium; при отсутствии bundled браузера задать WDTT_BROWSER_PATH и WDTT_PLAYWRIGHT_MODULE на локальные пути. Проверяются stock UI, 1440/390/360, измеренные значения, stale/null, независимое обновление при native auth failure и отсутствие мутаций/внешних запросов.
+Локальный browser smoke использует настоящий WSGI auth и синтетический native boundary, не VPS: `node tests/telemetry_browser.cjs`. Требуются локальный playwright/playwright-core и Chromium; при отсутствии bundled браузера задать WDTT_BROWSER_PATH и WDTT_PLAYWRIGHT_MODULE на локальные пути. Проверяются stock UI, 1440/390/360, измеренные значения, stale/null, независимое обновление при native auth failure, истечение отдельных наблюдений за 5 секунд без сетевого опроса и отсутствие мутаций/внешних запросов.
