@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "enabled": false,
+  "deployment_id": "synthetic-example-not-active",
+  "boot_id": "00000000-0000-0000-0000-000000000000",
+  "namespaces": {"ingress": [4, 101], "controller": [4, 102], "probe": [4, 103]},
+  "roles": {
+    "ingress": {"pid": 101, "start_ticks": 1001, "exe_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+    "bridge": {"pid": 102, "start_ticks": 1002, "exe_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+    "relay": {"pid": 103, "start_ticks": 1003, "exe_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+    "proof": {"pid": 104, "start_ticks": 1004, "exe_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+  },
+  "steering_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+  "probe_network_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "configs": {
+    "bridge": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "relay": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "key_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+}

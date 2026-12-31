@@ -19,6 +19,7 @@ import subprocess
 import time
 
 from .managed_setup import canonical, compile_config, normalize, PlanError
+from . import managed_handoff as handoff
 
 VERSION = 1
 MAX_REQUEST = 256 * 1024
@@ -75,7 +76,8 @@ def validate_hash(value):
 
 class Policy:
     """Immutable owner-provisioned inventory; request cannot change endpoints."""
-    def __init__(self, raw):
+    def __init__(self, raw, *, handoff_id=None):
+        self.handoff_id = handoff_id
         exact(raw, ("version", "listen_port", "egress", "geoip", "geosite",
                     "initial_plan", "xray_sha256"))
         if type(raw["version"]) is not int or raw["version"] != VERSION:
@@ -94,7 +96,12 @@ class Policy:
                 raise ControllerError("invalid_policy")
             self.geo[name] = frozenset(v)
         self.initial = self.plan(raw["initial_plan"])
-        self.policy_hash = digest(raw)
+        if self.handoff_id is not None:
+            reserved = [e for e in self.egress if e["name"] == handoff.PROBE_CONNECTOR]
+            if len(reserved) != 1 or reserved[0]["kind"] != "socks":
+                raise ControllerError("invalid_policy")
+        self.policy_hash = digest(raw) if self.handoff_id is None else digest(
+            {"policy": raw, "handoff_deployment": self.handoff_id, "probe_version": handoff.VERSION})
 
     def plan(self, editable):
         exact(editable, ("default", "rules"))
@@ -109,6 +116,9 @@ class Policy:
                 if not set(rule.get(name, ())) <= self.geo[name]:
                     raise ControllerError("invalid_plan")
         # No raw connector data in panel response.
+        if self.handoff_id is not None and (full["default"] == handoff.PROBE_CONNECTOR or
+                any(r["egress"] == handoff.PROBE_CONNECTOR for r in full["rules"])):
+            raise ControllerError("invalid_plan")
         result = {"default": full["default"], "rules": full["rules"]}
         if len(canonical(result)) > MAX_PLAN:
             raise ControllerError("invalid_plan")
@@ -116,14 +126,22 @@ class Policy:
 
     def compile(self, editable):
         plan = self.plan(editable)
-        return compile_config(normalize({"version": VERSION, "mode": "standalone",
+        compiled = compile_config(normalize({"version": VERSION, "mode": "standalone",
                                         "listen_port": self.listen_port,
                                         "egress": self.egress, **plan}))
+        if self.handoff_id is not None:
+            # Reserved local proof target cannot be removed or redirected by
+            # any editable plan. Never send this challenge to external egress.
+            compiled["routing"]["rules"].insert(0, {
+                "type":"field","ip":[handoff.PROBE_ADDRESS],"port":str(handoff.PROBE_PORT),
+                "network":"tcp","outboundTag":handoff.PROBE_CONNECTOR})
+        return compiled
 
     def connectors(self):
         return [{"name": "direct", "kind": "direct"},
                 {"name": "block", "kind": "block"}] + [
-            {"name": x["name"], "kind": x["kind"]} for x in self.egress]
+            {"name": x["name"], "kind": x["kind"]} for x in self.egress
+            if self.handoff_id is None or x["name"] != handoff.PROBE_CONNECTOR]
 
 
 def trusted_path(path, leaf_is_dir=True):
@@ -253,7 +271,7 @@ class Store:
     MODES = {"policy.json": 0o600, "state.json": 0o600,
              "journal.json": 0o600, "runtime.json": 0o640,
              "candidate.json": 0o640, "controller.lock": 0o600,
-             "daemon.lock": 0o600}
+             "daemon.lock": 0o600, "handoff.json": 0o600, "handoff-key.json": 0o600}
 
     def __init__(self, path, *, owner_uid, runner_gid):
         if os.name != "posix":
@@ -358,8 +376,11 @@ class Store:
 
 class Controller:
     """Transaction logic around an exclusively owned runner."""
-    def __init__(self, store, policy, runner):
+    def __init__(self, store, policy, runner, gate=None):
+        if (policy.handoff_id is None) != (gate is None) or (gate is not None and gate.manifest.deployment_id != policy.handoff_id):
+            raise ControllerError("controller_unavailable")
         self.store, self.policy, self.runner = store, policy, runner
+        self.gate = gate
         self.fault = None
 
     def make_state(self, revision, plan, previous):
@@ -405,6 +426,8 @@ class Controller:
 
     def recover_startup(self):
         """Journal is write-ahead previous state, never a request-selected path."""
+        if self.gate is not None:
+            self.gate.invalidate()
         with self.store.lock():
             j = self.store.read("journal.json", missing=True)
             if j is not None:
@@ -463,14 +486,19 @@ class Controller:
             try:
                 s = self._current()
                 ready = self.runner.healthy()
+                if not ready and self.gate is not None:
+                    self.gate.invalidate()
+                verified = bool(ready and self.gate is not None and self.gate.check(s))
+                allowed = bool(ready and (verified if self.gate is not None else owner))
                 if ready:
-                    reason = "ready" if owner else "handoff_unverified"
-                return {"provided": True, "apply": ready and owner, "preview": True,
-                        "rollback": ready and owner and s["previous"] is not None,
+                    reason = "ready" if allowed else "handoff_unverified"
+                return {"provided": True, "apply": allowed, "preview": True,
+                        "rollback": allowed and s["previous"] is not None,
                         "scope": "qwdtt-owned-tcp", "health_scope": "local_listener",
-                        "handoff_verified": False, "reason_code": reason}
+                        "handoff_verified": verified, "reason_code": reason}
             except (OSError, ControllerError):
-                pass
+                if self.gate is not None:
+                    self.gate.invalidate()
         return {"provided": True, "apply": False, "preview": False, "rollback": False,
                 "scope": "qwdtt-owned-tcp", "health_scope": "local_listener",
                 "handoff_verified": False, "reason_code": reason}
@@ -484,7 +512,11 @@ class Controller:
 
     def apply(self, s, request, rollback=False):
         if self.fault or not self.runner.healthy():
+            if self.gate is not None:
+                self.gate.invalidate()
             raise ControllerError("controller_unavailable")
+        if self.gate is not None and not self.gate.check(s):
+            raise ControllerError("handoff_unverified")
         if request["approve"] is not True:
             raise ControllerError("approval_required")
         if (type(request["revision"]) is not int or not validate_hash(request["state_hash"])
@@ -507,26 +539,40 @@ class Controller:
                 raise ControllerError("invalid_plan")
             if self._current() != s:
                 raise ControllerError("stale_state")
+            if self.gate is not None and not self.gate.check(s):
+                raise ControllerError("handoff_unverified")
             # Write-ahead backup is durable before active bytes or process change.
             journal = {"version": VERSION, "phase": "prepared", "previous": s, "proposed": new}
             self.store.write("journal.json", journal)
             try:
+                if self.gate is not None:
+                    self.gate.invalidate()
                 self.store.write("runtime.json", self.policy.compile(p["plan"]))
                 if not self.runner.start(runtime):
+                    raise ControllerError("health_gate_failed")
+                if self.gate is not None and not self.gate.prove(new):
                     raise ControllerError("health_gate_failed")
                 self.store.write("state.json", new)
                 journal["phase"] = "committed"
                 self.store.write("journal.json", journal)
             except (ControllerError, OSError):
                 try:
+                    if self.gate is not None:
+                        self.gate.invalidate()
                     journal["phase"] = "prepared"
                     self.store.write("journal.json", journal)
                     self.store.write("runtime.json", self.policy.compile(s["plan"]))
                     self.store.write("state.json", s)
                     if not self.runner.validate(runtime) or not self.runner.start(runtime):
                         raise ControllerError("rollback_failed")
+                    if self.gate is not None:
+                        # Restore local runtime even if proof is temporarily
+                        # unavailable; authority remains disabled on failure.
+                        self.gate.prove(s)
                     self.store.remove("journal.json")
                 except (ControllerError, OSError):
+                    if self.gate is not None:
+                        self.gate.invalidate()
                     self.fault = "rollback_failed"
                     self.runner.stop()
                     raise ControllerError("rollback_failed") from None
@@ -541,7 +587,7 @@ class Controller:
             raise ControllerError("invalid_request")
         op = request.get("operation")
         base = ("version", "operation")
-        if op in ("capabilities", "status", "current", "rollback_preview"):
+        if op in ("capabilities", "status", "current", "rollback_preview", "attest"):
             exact(request, base)
         elif op == "preview":
             exact(request, base + ("plan",))
@@ -555,6 +601,10 @@ class Controller:
             if op == "status":
                 return self.capabilities(owner=owner)
             s = self._current()
+            if op == "attest":
+                if not owner or self.gate is None or not self.runner.healthy() or not self.gate.prove(s):
+                    raise ControllerError("handoff_unverified")
+                return self.capabilities(owner=True)
             if op == "current":
                 return self.current(s)
             if op == "preview":
@@ -563,10 +613,9 @@ class Controller:
                 if s["previous"] is None:
                     raise ControllerError("no_previous")
                 return self.preview(s, s["previous"])
-            # P0 has no independently verified traffic handoff. Root may
-            # administer its own local controller, but the panel must never
-            # gain route mutation authority from a mere ready SOCKS listener.
-            if not owner:
+            # No manifest: same P0 owner-only local mode. Enabled handoff:
+            # both owner and panel must hold a fresh real proof lease.
+            if self.gate is None and not owner:
                 raise ControllerError("handoff_unverified")
             return self.apply(s, request, rollback=op == "rollback")
 
@@ -619,6 +668,12 @@ class XrayRunner:
     def stop(self):
         self._stop(self.process)
         self.process = None
+
+    def identity(self):
+        p = self.process
+        if p is None or p.poll() is not None:
+            raise ControllerError("controller_unavailable")
+        return {"pid": p.pid, "start_ticks": handoff.process_start(p.pid)}
 
     def _owns_listener(self):
         p = self.process
@@ -770,7 +825,13 @@ def main(argv=None):
         store = Store(ROOT, owner_uid=0, runner_gid=runner.pw_gid)
         try:
             with store.lock("daemon.lock"):
-                policy = Policy(store.read("policy.json"))
+                m = store.read("handoff.json", missing=True)
+                key = store.read("handoff-key.json", missing=True)
+                if (m is None) != (key is None):
+                    raise ControllerError("controller_unavailable")
+                manifest = None if m is None else handoff.Manifest(m, key)
+                policy = Policy(store.read("policy.json"),
+                                handoff_id=None if manifest is None else manifest.deployment_id)
                 with BINARY.open("rb") as stream:
                     checksummer = hashlib.sha256()
                     for block in iter(lambda: stream.read(1024 * 1024), b""):
@@ -779,7 +840,10 @@ def main(argv=None):
                 if checksum != policy.binary_hash:
                     raise ControllerError("controller_unavailable")
                 proc = XrayRunner(BINARY, policy.listen_port, uid=runner.pw_uid, gid=runner.pw_gid)
-                controller = Controller(store, policy, proc)
+                gate = None if manifest is None else handoff.HandoffGate(
+                    manifest, handoff.RuntimeIdentity(store, manifest),
+                    handoff.UnixProofTransport(), proc.identity)
+                controller = Controller(store, policy, proc, gate=gate)
                 if args.operation == "initialize":
                     controller.initialize()
                 else:
@@ -798,7 +862,7 @@ def main(argv=None):
                         proc.stop()
         finally:
             store.close()
-    except (ControllerError, OSError, KeyError, ValueError, AttributeError, subprocess.TimeoutExpired):
+    except (ControllerError, handoff.HandoffError, OSError, KeyError, ValueError, AttributeError, subprocess.TimeoutExpired):
         # No paths, subprocess output, credentials or user traffic in logs.
         raise SystemExit("controller_unavailable") from None
 
