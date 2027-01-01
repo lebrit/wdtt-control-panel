@@ -1,6 +1,8 @@
 import io
 import json
 import sys
+import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +11,51 @@ from wsgiref.util import setup_testing_defaults
 
 from wdtt_panel import app
 from wdtt_panel.security import csrf_token, hash_password, read_session
+
+
+class RateLimiterTests(unittest.TestCase):
+    def test_bounded_keys_failures_and_saturated_unknown_fail_closed(self):
+        rate = app.RateLimiter()
+        now = [1000.0]
+        with mock.patch.object(app.time, "monotonic", side_effect=lambda: now[0]), mock.patch.object(rate, "MAX_KEYS", 4):
+            for i in range(1000):
+                self.assertTrue(rate.allowed("empty-" + str(i)))
+            self.assertEqual(rate.failures, {})
+            for _ in range(100):
+                rate.fail("blocked")
+            self.assertFalse(rate.allowed("blocked"))
+            self.assertEqual(len(rate.failures[rate._key("blocked")]), rate.MAX_FAILURES)
+            for i in range(3):
+                rate.fail("held-" + str(i))
+            for i in range(1000):
+                key = "unknown-" + str(i)
+                self.assertFalse(rate.allowed(key))
+                rate.fail(key)
+            self.assertEqual(len(rate.failures), 4)
+            self.assertTrue(all(isinstance(key, bytes) and len(key) == 32 for key in rate.failures))
+            self.assertFalse(rate.allowed("blocked"))
+            self.assertTrue(rate.allowed("held-0"))
+            rate.clear("held-0")
+            self.assertTrue(rate.allowed("new"))
+            rate.fail("new")
+            self.assertEqual(len(rate.failures), 4)
+            # Unrelated stale keys expire without another request to each key.
+            now[0] += rate.WINDOW_SECS
+            self.assertTrue(rate.allowed("fresh"))
+            self.assertEqual(rate.failures, {})
+
+    def test_partial_window_keeps_latest_failures(self):
+        rate = app.RateLimiter()
+        now = [0.0]
+        with mock.patch.object(app.time, "monotonic", side_effect=lambda: now[0]):
+            for i in range(10):
+                now[0] = float(i)
+                rate.fail("key")
+            self.assertEqual(rate.failures[rate._key("key")], list(map(float, range(2, 10))))
+            now[0] = 901.0
+            self.assertFalse(rate.allowed("key"))
+            now[0] = 902.0
+            self.assertTrue(rate.allowed("key"))
 
 
 class AppSmokeTests(unittest.TestCase):
@@ -72,6 +119,47 @@ class AppSmokeTests(unittest.TestCase):
 
         response = b"".join(self.panel(environ, start_response))
         return captured, response
+
+    def test_audit_retention_preserves_existing_by_default_and_opt_in_only(self):
+        with closing(sqlite3.connect(self.state)) as db:
+            schema = db.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name").fetchall()
+            db.executemany("INSERT INTO audit(created_at,username,remote_addr,action,status,detail) VALUES(?,?,?,?,?,?)",
+                           [(i,"synthetic","127.0.0.1","fixture","ok","") for i in range(205)])
+            db.execute("INSERT INTO vk_hash_library(value,created_at) VALUES (?,?)", ("fixture", 1))
+            db.commit()
+        self.panel.audit({"REMOTE_ADDR":"127.0.0.1"}, "fixture", "ok")
+        with closing(sqlite3.connect(self.state)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM audit").fetchone()[0], 206)
+        self.assertEqual(len(self.panel.audit_rows()["items"]), 200)
+        config = json.loads(self.config.read_text(encoding="utf-8"))
+        config["audit_retention"] = {"mode":"keep_latest", "max_rows":200}
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+        opted_in = app.Panel()
+        with closing(sqlite3.connect(self.state)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM audit").fetchone()[0], 206)
+        opted_in.audit({"REMOTE_ADDR":"127.0.0.1"}, "fixture", "ok")
+        with closing(sqlite3.connect(self.state)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*),MIN(id),MAX(id) FROM audit").fetchone(), (200, 8, 207))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM vk_hash_library").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name").fetchall(), schema)
+        # Removing the optional config stops future pruning; no default deletion.
+        del config["audit_retention"]
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+        app.Panel().audit({"REMOTE_ADDR":"127.0.0.1"}, "fixture", "ok")
+        with closing(sqlite3.connect(self.state)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM audit").fetchone()[0], 201)
+
+    def test_audit_retention_rejects_bad_config_before_state(self):
+        config = json.loads(self.config.read_text(encoding="utf-8"))
+        for invalid in (None, {}, {"mode":"keep_latest","max_rows":True}, {"mode":"keep_latest","max_rows":199},
+                        {"mode":"keep_latest","max_rows":100001}, {"mode":"keep_latest","max_rows":200.0},
+                        {"mode":"other","max_rows":200}, {"mode":"keep_latest","max_rows":200,"extra":True}):
+            config["audit_retention"] = invalid
+            self.config.write_text(json.dumps(config), encoding="utf-8")
+            with mock.patch.object(app.Panel,"init_state") as initialized:
+                with self.assertRaisesRegex(RuntimeError,"Invalid audit_retention"):
+                    app.Panel()
+                initialized.assert_not_called()
 
     def test_api_v1_password_login_and_bearer_requests(self):
         headers, body = self.request("/private-panel-path/api/v1/info")

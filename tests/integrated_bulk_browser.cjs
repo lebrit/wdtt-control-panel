@@ -62,8 +62,8 @@ async function run(){
   const draft=JSON.parse(await p.textContent("#q-route-result"));assert.equal(draft.mutates_host,false);assert.equal(draft.normalized.mode,"standalone");assert.equal(draft.config.inbounds[0].listen,"127.0.0.1");
   assert.deepEqual(await service.counts(),nativeBefore);assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
   // Visual draft: actual strict WSGI endpoint, synthetic egress definitions only.
-  const previewPosts=[];
-  p.on("request",r=>{if(r.method()==="POST" && r.url().endsWith("/api/attached/sidecar/preview"))previewPosts.push(r.postDataJSON())});
+  const previewPosts=[],previewBytes=[];
+  p.on("request",r=>{if(r.method()==="POST" && r.url().endsWith("/api/attached/sidecar/preview")){previewPosts.push(r.postDataJSON());previewBytes.push(Buffer.byteLength(r.postData(),"utf8"))}});
   const manifest=async()=>JSON.parse(await p.locator("#q-route-draft").inputValue());
   assert(await p.locator('[data-plan-preset="1"]').isDisabled());assert(await p.locator('[data-plan-preset="2"]').isDisabled());
   assert.equal(await p.locator('.q-route-editor button').filter({hasText:/Применить/}).count(),0);
@@ -129,6 +129,53 @@ async function run(){
     const result=await route.fetch();await p.locator('[data-plan-rule="0"] [data-plan-field="domains"]').fill('gemini.google.com\nexample.net');await route.fulfill({response:result});
   },{times:1});
   await p.click('#q-route-check');await p.waitForSelector('#q-route-check:enabled');assert(!await p.isVisible('#q-route-review'));
+  // Actual compact attached HTTP limit; pretty exported valid JSON must round-trip.
+  const domainOfLength=(length,index)=>{
+    const suffix=`.i${String(index).padStart(3,"0")}.test`,parts=[];let remaining=length-suffix.length;
+    while(remaining>63){parts.push("a".repeat(62));remaining-=63;}
+    return [...parts,"a".repeat(remaining)].join(".")+suffix;
+  };
+  function boundaryPlan(bytes){
+    const domains=Array.from({length:64},(_,i)=>domainOfLength(250,i));
+    const plan={version:1,mode:"standalone",listen_port:17890,default:"direct",egress:[],rules:[{egress:"direct",domains}]};
+    domains.push(domainOfLength(bytes-Buffer.byteLength(JSON.stringify(plan),"utf8")-3,64));
+    assert.equal(Buffer.byteLength(JSON.stringify(plan),"utf8"),bytes);return plan;
+  }
+  const limit=boundaryPlan(16384),overLimit=boundaryPlan(16385),draftBeforeBoundary=await manifest();
+  const expertSummary=()=>p.locator('#q-route-import').locator('..').locator('..').locator('summary');
+  async function importText(text){await p.fill('#q-route-import',text);await p.click('#q-route-import-button')}
+  await expertSummary().click();
+  for(const raw of [JSON.stringify(overLimit),JSON.stringify(draftBeforeBoundary).replace('"listen_port":17890','"listen_port":17890.0'),JSON.stringify(draftBeforeBoundary).replace('"listen_port":17890','"listen_port":1.789e4')]){
+    await importText(raw);assert.deepEqual(await manifest(),draftBeforeBoundary);assert((await p.textContent('#q-route-import-status')).length>8);
+  }
+  const beforeBoundaryPosts=previewPosts.length;
+  await importText(JSON.stringify(limit));assert.deepEqual(await manifest(),limit);
+  const pretty=await p.locator('#q-route-draft').inputValue();assert(Buffer.byteLength(pretty,"utf8")>16384);
+  await importText(pretty);assert.deepEqual(await manifest(),limit);assert(!await p.isDisabled('#q-route-check'));
+  // Oversized manual draft validation disables preview and refuses even dispatched clicks.
+  await p.click('[data-plan-rule="0"] summary');await p.locator('[data-plan-rule="0"] [data-plan-field="domains"]').fill(overLimit.rules[0].domains.join('\n'));
+  assert(await p.isDisabled('#q-route-check'));await p.evaluate(()=>document.querySelector('#q-route-check').dispatchEvent(new Event('click')));assert.equal(previewPosts.length,beforeBoundaryPosts);
+  await importText(pretty);await expertSummary().click();
+  await p.click('#q-route-check');await p.waitForSelector('#q-route-review:visible');assert.equal(previewBytes.at(-1),16384);assert.deepEqual(previewPosts.at(-1),limit);
+  const oversizedHTTP=await p.evaluate(async body=>{const base=document.querySelector('meta[name=base-path]').content,csrf=document.querySelector('meta[name=csrf-token]').content;return (await fetch(base+'api/attached/sidecar/preview',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify(body)})).status},overLimit);
+  assert.equal(oversizedHTTP,400);assert.equal(previewBytes.at(-1),16385);
+  await expertSummary().click();await importText(JSON.stringify(draftBeforeBoundary));await expertSummary().click();
+  // A previously successful preview ceases to be confirmation when management TTL expires.
+  const expireClock=()=>p.evaluate(()=>{window.__routeClock=Date.now.bind(Date);Date.now=()=>window.__routeClock()+120001;document.dispatchEvent(new Event('visibilitychange'))});
+  const restoreClock=()=>p.evaluate(()=>{Date.now=window.__routeClock;delete window.__routeClock});
+  const assertExpired=async expected=>{
+    await p.waitForSelector('#q-error:visible');assert(await p.isDisabled('#q-route-check'));
+    assert(!await p.isVisible('#q-route-review'));assert(!await p.isVisible('#q-route-result-details'));assert.equal(await p.textContent('#q-route-result'),"");assert.equal(await p.textContent('#q-route-review'),"");
+    assert((await p.textContent('#q-route-validation')).includes('повторно'));assert.deepEqual(await manifest(),expected);
+  };
+  async function refreshRouteDraft(expected){await restoreClock();await p.click('#q-close');await p.click('#q-refresh');await p.waitForSelector('#q-route-plan:visible');await p.click('#q-route-plan');assert.deepEqual(await manifest(),expected);assert(!await p.isVisible('#q-route-review'))}
+  await p.click('#q-route-check');await p.waitForSelector('#q-route-review:visible');await p.click('#q-route-result-details summary');
+  await expireClock();await assertExpired(draftBeforeBoundary);const expiredPosts=previewPosts.length;
+  await p.evaluate(()=>document.querySelector('#q-route-check').dispatchEvent(new Event('click')));assert.equal(previewPosts.length,expiredPosts);
+  await refreshRouteDraft(draftBeforeBoundary);await p.click('#q-route-check');await p.waitForSelector('#q-route-review:visible');
+  await p.route('**/api/attached/sidecar/preview',async route=>{const upstream=await route.fetch();await expireClock();await route.fulfill({response:upstream})},{times:1});
+  const expiredReceipt=p.waitForResponse(response=>response.url().endsWith('/api/attached/sidecar/preview'));
+  await p.click('#q-route-check');await expiredReceipt;await assertExpired(draftBeforeBoundary);await refreshRouteDraft(draftBeforeBoundary);
   // Capability denial from a current overview also blocks programmatic clicks.
   await p.click('#q-close');
   await p.route('**/api/attached/overview',async route=>{const res=await route.fetch(),body=await res.json();body.result.deployment.capabilities.routing.preview=false;await route.fulfill({response:res,json:body})},{times:1});
@@ -136,7 +183,7 @@ async function run(){
   const blockedPreviewCount=previewPosts.length;
   await p.evaluate(()=>document.querySelector('#q-route-plan').dispatchEvent(new Event('click')));assert(!await p.locator('#q-modal').evaluate(d=>d.open));assert.equal(previewPosts.length,blockedPreviewCount);
   await p.click('#q-refresh');await p.waitForSelector('#q-route-plan:visible');await p.click('#q-route-plan');
-  console.log('Visual Attached routing editor PASS: real compiler parity; all four selectors; rule add/delete/reorder; connector absence/referenced delete; invalid CIDR/duplicate/import; 4 viewport widths; no native operations or Apply.');
+  console.log('Visual Attached routing editor PASS: real compiler parity; all four selectors; rule add/delete/reorder; connector absence/referenced delete; invalid CIDR/duplicate/import; exact 16384/16385 HTTP boundary, integer import, pretty roundtrip, stale receipt/TTL/capability denial; 4 viewport widths; no native operations or Apply.');
   if(process.argv.includes("--routing-only")) {assert.deepEqual(errors,[]);assert.deepEqual(external,[]);assert.deepEqual(await service.counts(),nativeBefore);await c.close();return;}
   await p.click("#q-close");
   await p.click("a[href='#users']");await p.waitForSelector("#q-sort");

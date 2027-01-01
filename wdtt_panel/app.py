@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import mimetypes
@@ -39,29 +40,69 @@ class ThreadingServer(ThreadingMixIn, WSGIServer):
 
 
 class RateLimiter:
+    WINDOW_SECS = 900
+    MAX_FAILURES = 8
+    MAX_KEYS = 4096
+    SWEEP_SECS = 60
+
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.failures: dict[str, list[float]] = {}
+        self.failures: dict[bytes, list[float]] = {}
+        self.next_sweep = 0.0
+
+    @staticmethod
+    def _key(key: str) -> bytes:
+        # Forwarded address strings must not be retained at arbitrary sizes.
+        return hashlib.sha256(key.encode("utf-8", "surrogatepass")).digest()
+
+    def _recent(self, key: bytes, now: float) -> list[float]:
+        recent = [stamp for stamp in self.failures.get(key, ()) if stamp > now - self.WINDOW_SECS]
+        if recent:
+            self.failures[key] = recent
+        else:
+            self.failures.pop(key, None)
+        return recent
+
+    def _sweep(self, now: float) -> None:
+        if now >= self.next_sweep:
+            for key in list(self.failures):
+                self._recent(key, now)
+            self.next_sweep = now + self.SWEEP_SECS
 
     def allowed(self, key: str) -> bool:
-        cutoff = time.time() - 900
+        digest = self._key(key)
         with self.lock:
-            recent = [stamp for stamp in self.failures.get(key, []) if stamp > cutoff]
-            self.failures[key] = recent
-            return len(recent) < 8
+            now = time.monotonic()
+            self._sweep(now)
+            recent = self._recent(digest, now)
+            # Never evict active failures to admit a new key: saturation fails closed.
+            return len(recent) < self.MAX_FAILURES and (bool(recent) or len(self.failures) < self.MAX_KEYS)
 
     def fail(self, key: str) -> None:
+        digest = self._key(key)
         with self.lock:
-            self.failures.setdefault(key, []).append(time.time())
+            now = time.monotonic()
+            self._sweep(now)
+            recent = self._recent(digest, now)
+            if recent or len(self.failures) < self.MAX_KEYS:
+                self.failures[digest] = (recent + [now])[-self.MAX_FAILURES:]
 
     def clear(self, key: str) -> None:
         with self.lock:
-            self.failures.pop(key, None)
+            self.failures.pop(self._key(key), None)
 
 
 class Panel:
     def __init__(self) -> None:
         self.config = self.load_config()
+        self.audit_retention_rows = None
+        if "audit_retention" in self.config:
+            retention = self.config["audit_retention"]
+            if (not isinstance(retention, dict) or set(retention) != {"mode", "max_rows"}
+                    or retention["mode"] != "keep_latest" or type(retention["max_rows"]) is not int
+                    or not 200 <= retention["max_rows"] <= 100_000):
+                raise RuntimeError("Invalid audit_retention: explicit keep_latest mode and max_rows 200..100000 required")
+            self.audit_retention_rows = retention["max_rows"]
         self.mode = self.config.get("mode", "legacy")
         if self.mode not in ("legacy", "attached"):
             raise RuntimeError("Unknown panel deployment mode")
@@ -161,6 +202,11 @@ class Panel:
                 "INSERT INTO audit(created_at, username, remote_addr, action, status, detail) VALUES(?,?,?,?,?,?)",
                 (int(time.time()), username, remote, action, status, detail[:1000]),
             )
+            if self.audit_retention_rows is not None:
+                # Explicit owner opt-in only: trim oldest audit rows in the same
+                # transaction, never at startup or in another table.
+                db.execute("DELETE FROM audit WHERE id < (SELECT id FROM audit ORDER BY id DESC LIMIT 1 OFFSET ?)",
+                           (self.audit_retention_rows - 1,))
             db.commit()
 
     @staticmethod

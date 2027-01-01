@@ -2451,8 +2451,24 @@
       });
     }
 
+    function invalidateRoutePreview(reason = "") {
+      const result = $("#q-route-result");
+      if (!result) return;
+      result.textContent = "";
+      const details = $("#q-route-result-details"), review = $("#q-route-review");
+      details.hidden = true; details.open = false;
+      review.hidden = true; review.textContent = "";
+      if (reason) {
+        const validation = $("#q-route-validation");
+        validation.textContent = reason;
+        validation.classList.remove("q-route-invalid");
+        $("#q-route-check").disabled = true;
+      }
+    }
+    const ROUTE_RECHECK = "Данные управления устарели или недоступны. Черновик сохранён; обновите API и проверьте его повторно.";
     function syncPageControls() {
       const canPreview = managementFresh() && capabilities.routing?.preview === true;
+      if (!canPreview) invalidateRoutePreview(ROUTE_RECHECK);
       $("#q-routing-plan-card").hidden = !canPreview;
       $("#q-network-availability").textContent = canPreview ? "Доступно: проверить черновик отдельной маршрутизации." :
         paused ? "API недоступен или данные устарели. Обновите состояние." :
@@ -2523,6 +2539,7 @@
       paused = true;
       managementStamp = null;
       clearTimeout(managementExpiry);
+      invalidateRoutePreview(ROUTE_RECHECK);
       $("#q-error").textContent = reason;
       $("#q-error").hidden = false;
       $("#q-api").textContent = status;
@@ -2626,6 +2643,10 @@
     const planName = name => typeof name === "string" && name===name.trim() && /^[A-Za-z0-9_-]{1,32}$/.test(name);
     const planPort = port => Number.isInteger(port) && port >= 1024 && port <= 65535;
     const planBytes = text => new TextEncoder().encode(text).length;
+    // Match the attached WSGI request limit; the standalone planner differs.
+    const ROUTE_REQUEST_MAX_BYTES = 16 * 1024;
+    // Pretty expert JSON can legitimately exceed compact request bytes.
+    const ROUTE_IMPORT_MAX_BYTES = 256 * 1024;
     const planTargets = plan => ["direct","block",...plan.egress.map(item=>item.name)];
     const planTargetLabel = tag => tag === "direct" ? "Напрямую (сервер)" : tag === "block" ? "Блокировать" : tag;
     const targetOptions = (plan,tag) => planTargets(plan).map(value=>`<option value="${escapeHtml(value)}" ${value===tag?"selected":""}>${escapeHtml(planTargetLabel(value))}</option>`).join("");
@@ -2706,16 +2727,20 @@
           planAssert(matches>0,"Укажите хотя бы один домен, IP/CIDR или Geo-тег.");
         } catch(error) { throw new Error(`Правило ${index+1}: ${error.message}`); }
       }
-      planAssert(planBytes(JSON.stringify(plan))<=262144,"JSON превышает 256 КиБ.");
+      const compact = JSON.stringify(plan);
+      planAssert(planBytes(compact)<=ROUTE_REQUEST_MAX_BYTES,"Запрос превышает лимит Attached API 16 КиБ. Уменьшите черновик.");
+      return compact;
     }
     function importRoutePlan(text) {
-      planAssert(planBytes(text)<=262144,"JSON превышает 256 КиБ.");
+      planAssert(planBytes(text)<=ROUTE_IMPORT_MAX_BYTES,"Исходный JSON превышает 256 КиБ.");
       const plan=JSON.parse(text); // Validate syntax first; detect duplicate object keys before reserializing.
-      const tokens=text.match(/"(?:\\.|[^"\\])*"|[{}\[\]:,]/gs)||[], stack=[];
+      const tokens=text.match(/"(?:\\.|[^"\\])*"|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|[{}\[\]:,]/gs)||[], stack=[];
       tokens.forEach((token,index)=>{
         if(token==="{") stack.push(new Set()); else if(token==="[") stack.push(null);
         else if(token==="}" || token==="]") stack.pop();
-        else if(token[0]==='"' && tokens[index+1]===":" && stack.at(-1)) {
+        else if (/^[-0-9]/.test(token)) {
+          planAssert(/^-?(?:0|[1-9][0-9]*)$/.test(token) && Number.isSafeInteger(Number(token)),"Числа схемы должны быть целыми JSON-числами без дробной части и экспоненты.");
+        } else if(token[0]==='"' && tokens[index+1]===":" && stack.at(-1)) {
           const key=JSON.parse(token), keys=stack.at(-1);
           planAssert(!keys.has(key),"Повторяющийся ключ JSON."); keys.add(key);
         }
@@ -2744,7 +2769,7 @@
         <section class="q-route-section"><div class="q-between"><h3>2. Правила по приоритету</h3><span id="q-route-rule-count" class="q-tag"></span></div><p>Сверху вниз: первое совпадение побеждает. Исключения выше общих правил. Домены, IP и Geo-категории в одной строке работают как «ИЛИ». Для IP-правил домены не резолвятся (AsIs).</p>
           <div class="q-route-presets" id="q-route-presets"></div><p class="q-route-note">Шаблоны — примеры. Наличие Geo-категорий и выходов не проверено; Gemini-список не исчерпывающий. FI/US доступны после явного задания соответствующего тега.</p>
           <div id="q-route-rules" class="q-route-rules"></div><button id="q-route-add-rule" type="button" class="q-primary">+ Добавить вручную</button></section>
-        <section class="q-route-section"><div class="q-between"><h3>3. Проверка черновика</h3><span class="q-tag">Без применения</span></div><p id="q-route-validation" role="status" aria-live="polite"></p><button id="q-route-check" class="q-primary" type="button">Проверить черновик</button><div id="q-route-review" class="q-route-review" role="status" hidden></div>
+        <section class="q-route-section"><div class="q-between"><h3>3. Проверка черновика</h3><span class="q-tag">Без применения</span></div><p id="q-route-size" class="q-route-note"></p><p id="q-route-validation" role="status" aria-live="polite"></p><button id="q-route-check" class="q-primary" type="button">Проверить черновик</button><div id="q-route-review" class="q-route-review" role="status" hidden></div>
           <details class="q-route-sub"><summary>Экспертный JSON · просмотр и импорт</summary><label>Текущий план (копируйте для экспорта)<textarea id="q-route-draft" rows="8" spellcheck="false" readonly></textarea></label><label>Вставьте JSON версии 1<textarea id="q-route-import" rows="5" maxlength="262144" spellcheck="false" placeholder="Без паролей и адресов удалённых серверов"></textarea></label><button id="q-route-import-button" type="button">Заменить черновик из JSON</button><small id="q-route-import-status" role="status"></small></details>
           <details id="q-route-result-details" class="q-route-sub" hidden><summary>Проверенный манифест и конфигурация Xray</summary><pre id="q-route-result"></pre></details>
         </section></div>`);
@@ -2753,7 +2778,8 @@
       const alive=()=>current===generation && modal.open;
       const updatePreview=()=>{
         $("#q-route-draft").value=JSON.stringify(routeDraft,null,2);
-        $("#q-route-result").textContent=""; $("#q-route-result-details").hidden=true; $("#q-route-review").hidden=true;
+        $("#q-route-size").textContent=`Размер запроса: ${planBytes(JSON.stringify(routeDraft)).toLocaleString("ru-RU")} / ${ROUTE_REQUEST_MAX_BYTES.toLocaleString("ru-RU")} байт (UTF-8).`;
+        invalidateRoutePreview();
         let ok=true; try { validateRoutePlan(routeDraft); validation.textContent="Черновик готов к проверке."; }
         catch(error) { ok=false; validation.textContent=error.message; }
         validation.classList.toggle("q-route-invalid",!ok); button.disabled=!ok || inflight || !previewAllowed();
@@ -2823,9 +2849,10 @@
       };
       button.onclick=async()=>{
         if(!canEdit()||inflight)return;
-        try { validateRoutePlan(routeDraft); } catch(error) { validation.textContent=error.message; return; }
-        const draft=JSON.stringify(routeDraft); inflight=true; button.disabled=true;
-        $("#q-route-result").textContent=""; $("#q-route-result-details").hidden=true; $("#q-route-review").hidden=true;
+        let draft;
+        try { draft=validateRoutePlan(routeDraft); } catch(error) { validation.textContent=error.message; return; }
+        inflight=true; button.disabled=true;
+        invalidateRoutePreview();
         validation.textContent="Проверяем черновик…";
         try {
           const result=await attachedRequest("sidecar/preview",JSON.parse(draft));
@@ -2834,7 +2861,7 @@
           $("#q-route-result").textContent=JSON.stringify(result,null,2); $("#q-route-result-details").hidden=false;
           const review=$("#q-route-review"); review.textContent="Черновик проверен. Маршруты сервера не изменены."+(typeof result.hash==="string" && /^[0-9a-f]{64}$/.test(result.hash)?" SHA-256: "+result.hash:""); review.hidden=false;
           validation.textContent="Проверка успешна; применение недоступно.";
-        } catch(error) { if(alive() && JSON.stringify(routeDraft)===draft) validation.textContent=error.message; }
+        } catch(error) { if(alive() && JSON.stringify(routeDraft)===draft && previewAllowed()) validation.textContent=error.message; }
         finally { inflight=false; if(alive() && previewAllowed()) { try {validateRoutePlan(routeDraft); button.disabled=false;} catch (_) {button.disabled=true;} } }
       };
       render();

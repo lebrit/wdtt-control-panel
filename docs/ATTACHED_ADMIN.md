@@ -203,3 +203,15 @@ temporary test directory; no key is committed. Both pin and CA validation,
 no auth header on pin mismatch, login/CSRF/bearer, mutation semantics, redaction,
 no legacy root helper, and explicit external port export are covered.
 No real native server or phone connection was tested by this backend task.
+
+## Local panel audit retention and login memory
+
+The rate limiter retains at most 4096 fixed-length failed-address buckets, with at most eight timestamps each over a 15-minute monotonic window. Empty checks allocate no bucket; expired entries are swept periodically. At capacity, unknown keys fail closed rather than evicting active failed-attempt histories. Existing trusted reverse-proxy assumptions and the login endpoints are unchanged.
+
+By default all existing and new audit records are retained; startup does not delete history. The 200-row API view is only a display limit. On a dedicated or attached panel whose owner explicitly chooses to keep a bounded logical audit history, first back up the panel database and then add this optional **local config** section:
+
+```json
+"audit_retention": {"mode":"keep_latest", "max_rows":10000}
+```
+
+The limit is an integer 200–100000. At the next successful local audit insert, the same SQLite transaction retains only the latest configured rows (including existing history); this is deliberate oldest-row rotation, not an archive, and cannot restore removed events. Other tables and schema are unchanged. Remove the entire section to preserve all subsequent rows. SQLite is not vacuumed automatically, so disk space already allocated may not shrink. Without explicit opt-in the audit table remains unbounded; administrators who require archival should back it up separately. No production config is changed by this source update.

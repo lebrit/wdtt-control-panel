@@ -277,6 +277,25 @@ class AttachedTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM user_traffic_state").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM metrics").fetchone()[0], 0)
 
+    def test_list_builds_one_sensitive_snapshot_with_original_redaction_order(self):
+        records = [entry("fixture-prefix", "fixture-prefix-long synthetic-device-B"),
+                   entry("fixture-prefix-long", "fixture-prefix-long fixture-prefix synthetic-device-A")]
+        records[0]["device_ids"] = ["synthetic-device-A"]
+        records[1]["device_ids"] = ["synthetic-device-B"]
+        adapter = self.panel.attached
+        def reference(record):
+            text = record["label"]
+            for source in [record, *records]:
+                for secret in [source["password"],source["diag_key"],source["vk_hash"],*source["device_ids"]]:
+                    if secret:
+                        text = text.replace(secret, "[redacted]")
+            return text[:64] or "WDTT"
+        with mock.patch.object(adapter,"_records",return_value=records),              mock.patch.object(adapter,"_snapshot_secrets",wraps=adapter._snapshot_secrets) as snapshot:
+            views = adapter.list_users()["users"]
+            snapshot.assert_called_once_with(records)
+        self.assertEqual({row["id"]:row["label"] for row in views},
+                         {adapter._user_id(record["password"]):reference(record) for record in records})
+
     def test_profile_only_deliberate_authenticated_post(self):
         row = self.list_row()
         for auth, csrf, expected in (("bearer", True, 200), ("cookie", False, 403), ("none", True, 401)):
@@ -532,6 +551,33 @@ class AttachedTests(unittest.TestCase):
         self.assertIn("geosite:ru-blocked", json.dumps(body))
         status, _ = self.request("attached/sidecar/apply", "POST", plan)
         self.assertEqual(status["status"], 404)
+        self.assertEqual(self.native.state["requests"], [])
+
+    def test_sidecar_exact_attached_body_limit_and_numeric_type(self):
+        def domain(length, index):
+            suffix = f".i{index:03d}.test"
+            remaining = length - len(suffix)
+            parts = []
+            while remaining > 63:
+                parts.append("a" * 62)
+                remaining -= 63
+            return ".".join(parts + ["a" * remaining]) + suffix
+        for size in (16384,16385):
+            domains = [domain(250, index) for index in range(64)]
+            plan = {"version":1,"mode":"standalone","listen_port":17890,"default":"direct","egress":[],
+                    "rules":[{"egress":"direct","domains":domains}]}
+            compact = lambda: json.dumps(plan,separators=(",",":")).encode("utf-8")
+            domains.append(domain(size-len(compact())-3, 64))
+            raw = compact()
+            self.assertEqual(len(raw),size)
+            headers, result = self.request("attached/sidecar/preview","POST",raw=raw)
+            self.assertEqual(headers["status"],200 if size==16384 else 400)
+            if size == 16384:
+                self.assertFalse(result["result"]["apply_available"])
+        plan = b'{"version":1,"mode":"standalone","listen_port":17890,"default":"direct","egress":[],"rules":[]}'
+        for token in (b"17890.0",b"1.789e4"):
+            headers, _ = self.request("attached/sidecar/preview","POST",raw=plan.replace(b"17890",token))
+            self.assertEqual(headers["status"],400)
         self.assertEqual(self.native.state["requests"], [])
 
     def assert_config_rejected_before_wsgi(self, raw, message):

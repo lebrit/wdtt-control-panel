@@ -16,8 +16,9 @@ import re
 import ssl
 import stat
 import time
+from itertools import chain
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 from urllib.parse import urlencode, urlsplit
 
 from .core import normalize_hashes, normalize_user_label, validate_ports, ValidationError
@@ -418,7 +419,7 @@ class AttachedAdmin:
         return values
 
     @staticmethod
-    def _safe_label(value: Any, secrets: list[str]) -> str:
+    def _safe_label(value: Any, secrets: Iterable[str]) -> str:
         label = value if isinstance(value, str) else ""
         for secret in secrets:
             if secret:
@@ -426,7 +427,19 @@ class AttachedAdmin:
         label = "".join(c for c in label if ord(c) >= 32 and ord(c) != 127).strip()
         return label[:64] or "WDTT"
 
-    def _view(self, entry: dict[str, Any], others: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    @staticmethod
+    def _record_secrets(record: dict[str, Any], ids: list[str]) -> Iterable[str]:
+        for field in ("password", "diag_key", "vk_hash"):
+            value = record.get(field)
+            if isinstance(value, str) and value:
+                yield value
+        yield from ids
+
+    def _snapshot_secrets(self, records: list[dict[str, Any]]) -> tuple[str, ...]:
+        return tuple(chain.from_iterable(self._record_secrets(record, self._device_ids(record)) for record in records))
+
+    def _view(self, entry: dict[str, Any], others: list[dict[str, Any]] | None = None, *,
+              shared_secrets: tuple[str, ...] | None = None) -> dict[str, Any]:
         if not isinstance(entry, dict):
             raise bad_response()
         password = self._secret(entry.get("password"))
@@ -436,13 +449,10 @@ class AttachedAdmin:
         legacy_ports_present = bool(entry.get("ports")) if isinstance(entry.get("ports"), str) else False
         if type(entry.get("is_deactivated")) is not bool:
             raise bad_response()
-        secrets = []
-        for record in [entry] + (others or []):
-            for field in ("password", "diag_key", "vk_hash"):
-                v = record.get(field)
-                if isinstance(v, str) and v:
-                    secrets.append(v)
-            secrets.extend(self._device_ids(record))
+        if shared_secrets is None:
+            shared_secrets = self._snapshot_secrets(others or [])
+        # Retain exact old replacement order (entry first, then native list order).
+        secrets = chain(self._record_secrets(entry, ids), shared_secrets)
         return {
             "id": self._user_id(password),
             "label": self._safe_label(entry.get("label"), secrets),
@@ -481,7 +491,8 @@ class AttachedAdmin:
 
     def list_users(self) -> dict[str, Any]:
         records = self._records()
-        views = [self._view(entry, records) for entry in records]
+        shared_secrets = self._snapshot_secrets(records)
+        views = [self._view(entry, shared_secrets=shared_secrets) for entry in records]
         views.sort(key=lambda row: (row["label"].casefold(), row["id"]))
         return {"mode": "attached", "users": views, "password_limit": PASSWORD_LIMIT, "limit_source": LIMIT_SOURCE}
 
