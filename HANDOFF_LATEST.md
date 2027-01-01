@@ -1,23 +1,26 @@
-# WDTT Control Panel 0.13.0
+# WDTT Control Panel
 
-## Changes
+## Актуальное состояние (синхронизировано с продакшном `adru-server`)
 
-- Fixed issues from screenshots: local systemd administrative socket, GeoFiles up to 128 MiB, WDTT network detection, journal retention save button, disk/inode preflight, HTTP root returns 404, extended user limit, VLESS TLS profiles.
-- Web process remains sandboxed with NoNewPrivileges and ProtectSystem=strict. Administrative socket is root:wdtt-panel, mode 0660, with an action allowlist.
-- WDTT extension v10 targets official server v1.4.3. It preserves existing databases and supports up to 65023 passwords; capacity depends on server resources. Bulk creation is capped at 100 per request.
-- VLESS requires managed Xray and a trusted panel TLS certificate. Local firewall rules are managed; the provider firewall must allow the selected TCP port.
+- **Продакшн-релиз панели:** коммит `bbede8e366d8f5c58ee2cf958ed91377bd77cf99` (активирован на `adru-server` в изолированном `attached`-поколении `8891c96f321d`, `3x-ui`, `nginx` и сервисы `qwdtt-*` не затрагивались и работают штатно).
+- **Ветка разработки:** `main` (включает `dot/attached-routing-ux-final-astra62` + `AGENTS.md` с правилами для Dots и Codex).
+- **Версия в коде:** `0.13.0` (`wdtt_panel/__init__.py`, `install.sh`, `README.md` — совместимо с `test_version_is_consistent`).
+- **Связанные компоненты:** Android-панель `0.6.4` (подписана, 45 тестов), VPN-клиент `1.5.1` (без изменений).
 
-## Verification
+## Что входит в актуальный `main` (поверх `v0.13.0` / `13025df`)
 
-- Windows: the 96-test Python suite passed, 3 Linux-specific tests skipped; official source patch regression included.
-- Bash syntax checked for all four scripts; JavaScript syntax and git diff checks passed.
-- Desktop/mobile browser regression covered retention persistence and VLESS create/copy/delete, without page errors or horizontal overflow.
-- Ubuntu CI passed Python regressions, the real systemd socket test from a readonly web namespace, and compilation/tests of the patched Go server: https://github.com/lebrit/wdtt-control-panel/actions/runs/36998180696
-- No production server was modified. Android is unchanged.
+- Режим `attached` для совместной работы с нативным контроллером и сохранностью `3x-ui` (fail-closed при неверной/дублирующейся конфигурации, прозрачная работа `users`/профилей по opaque ID).
+- Опциональная локальная телеметрия (`wdtt_panel/telemetry.py`, `telemetry_agent.py`) и изолированный контур `managed_controller` / `managed_bridge` / `managed_handoff` / `managed_setup` (по умолчанию в `attached` отключены).
+- Визуальный редактор черновиков маршрутов с предпросмотром (`sidecar/preview`, лимит 16 384 байт), импортом/экспортом JSON, локальными сообщениями об ошибках, блокировкой устаревших полей после истечения TTL без потери черновика и клавиатурной навигацией.
 
-## Deployment
+## Проверки
 
-- Run the bootstrap menu and choose update (2).
-- Save gateway/cascade settings after updating to apply the corrected network rules.
-- The extended limit becomes available only after the extension build succeeds; until then the old limit is retained.
-- Graphify artifacts, attachments, local tools and secrets must not be published.
+- Python unit-тесты (`python3 -m unittest discover -s tests`): все применимые тесты проходят (Linux/POSIX-специфичные пропускаются на Windows).
+- Браузерный тест Chromium (`tests/integrated_bulk_browser.cjs`): все 5 ширин экрана (`1440`, `1024`, `768`, `390`, `360`), редактор маршрутов, лимиты, TTL, телеметрия и отсутствие внешних запросов/ошибок.
+- Синтаксис JS (`node --check wdtt_panel/static/app.js`) и bash-скриптов (`bash -n`).
+- Изолированное VM-испытание переключения `green-to-green` в QEMU Debian 13 (`-nic none`) пройдено чисто (`TRIAL_EXCHANGE_BPF_VM_PASS`, `GREEN_VM_TEST_RC=0`), после чего панель на `adru-server` переключена в поколение `8891c96f321d` и проверена read-only по всем трём входам (`:8789`, `:443`, `:9443`).
+
+## Для дальнейшей работы (Dots / Codex)
+
+- Новые доработки вести от актуального `main`, руководствуясь [AGENTS.md](AGENTS.md).
+- Не обновлять работающий `adru-server` через `git pull` / `update.sh` — использовать только `green-to-green` при явной команде на серверную выкладку.
