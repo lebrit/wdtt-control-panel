@@ -557,6 +557,10 @@ body.attached.light-theme .q-t-item .q-t-bad { color: #a4262c; }
 .q-route-sub { min-width:0; border-top:1px solid var(--line); }
 .q-route-sub label { margin:8px 0; }
 .q-route-invalid { color:var(--danger)!important; }
+.q-route-feedback { color:var(--danger)!important; font-size:13px; overflow-wrap:anywhere; scroll-margin-top:76px; }
+.q-route-new-egress .q-route-feedback { grid-column:1/-1; }
+.q-route-locked input:disabled,.q-route-locked select:disabled,.q-route-locked textarea[readonly]:not(#q-route-draft) { opacity:.65; cursor:not-allowed; }
+.q-route-locked #q-route-stale { padding:8px; border:1px solid var(--line); border-radius:8px; background:var(--panel); }
 .q-route-review { padding:12px; border:1px solid var(--line); border-left:3px solid var(--aqua); border-radius:10px; overflow-wrap:anywhere; background:var(--panel); }
 #q-route-check,#q-route-add-rule { justify-self:start; }
 #q-route-result { white-space:pre-wrap; overflow-wrap:anywhere; max-height:40vh; overflow:auto; margin:0; font-size:12px; }

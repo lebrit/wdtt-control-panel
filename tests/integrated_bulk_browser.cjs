@@ -36,7 +36,7 @@ async function run(){
   await p.waitForSelector("#q-telemetry:visible");assert.deepEqual(await p.locator("#q-telemetry-resources b").allTextContents(),["25%","50%","75%"]);
   // Actual WSGI attached capability groups, no fabricated host controls.
   assert.equal(await p.locator(".q-main-nav a").count(),5);
-  for(const width of [1440,768,390,360]){
+  for(const width of [1440,1024,768,390,360]){
     await p.setViewportSize({width,height:900});
     assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
     if(process.env.WDTT_SCREENSHOT_DIR && [1440,390].includes(width)) await p.screenshot({path:path.join(process.env.WDTT_SCREENSHOT_DIR,"attached-overview-"+width+".png"),fullPage:true,animations:"disabled"});
@@ -69,25 +69,39 @@ async function run(){
   assert.equal(await p.locator('.q-route-editor button').filter({hasText:/Применить/}).count(),0);
   await p.locator('.q-route-new-egress').locator('..').locator('summary').click();
   async function addOutput(tag,kind,port){await p.fill("#q-route-egress-name",tag);await p.selectOption("#q-route-egress-kind",kind);await p.fill("#q-route-egress-port",String(port));await p.click("#q-route-add-egress")}
+  await addOutput("temporary","socks",21082);await p.click('[data-plan-delete-egress="0"]');
+  assert.equal(await p.evaluate(()=>document.activeElement.id),"q-route-default");
+  await p.click('#q-route-add-rule');await p.click('[data-plan-rule="0"] [data-plan-delete-rule]');
+  assert.equal(await p.evaluate(()=>document.activeElement.id),"q-route-add-rule");
   await addOutput("fi","socks",21080);await addOutput("us","http",21081);await addOutput("invalid-port","socks",21081);
+  const feedback=p.locator('#q-route-egress-status');assert(await feedback.isVisible());assert((await feedback.textContent()).includes('Порты'));
+  const feedbackBox=await feedback.boundingBox(),portBox=await p.locator('#q-route-egress-port').boundingBox();
+  assert(feedbackBox && portBox && feedbackBox.y>=0 && feedbackBox.y+feedbackBox.height<=844 && feedbackBox.y>=portBox.y+portBox.height && feedbackBox.y-(portBox.y+portBox.height)<40);
+  assert(!await p.locator('#q-route-validation').evaluate(n=>n.classList.contains('q-route-invalid')));
+  if(process.env.WDTT_SCREENSHOT_DIR)await p.screenshot({path:path.join(process.env.WDTT_SCREENSHOT_DIR,'routing-ux-egress-feedback-mobile.png'),animations:'disabled'});
+  await addOutput("spare","socks",21082);assert(!await feedback.isVisible());await p.click('[data-plan-delete-egress="2"]');
+  assert.equal(await p.evaluate(()=>document.activeElement.dataset.planDeleteEgress),"1");
   assert.deepEqual((await manifest()).egress,[{name:"fi",kind:"socks",port:21080},{name:"us",kind:"http",port:21081}]);
   await p.locator('.q-route-new-egress').locator('..').locator('summary').click();
   for(const i of [0,1,2])await p.click(`[data-plan-preset="${i}"]`);
   assert.deepEqual((await manifest()).rules.map(r=>r.egress),["direct","fi","us"]);
   await p.click('[data-plan-rule="2"] [data-plan-move="-1"]');await p.click('[data-plan-rule="1"] [data-plan-move="-1"]');
   assert.deepEqual((await manifest()).rules.map(r=>r.egress),["us","direct","fi"]);
-  await p.click('[data-plan-delete-egress="0"]');assert.equal((await manifest()).egress.length,2);
+  await p.click('[data-plan-delete-egress="0"]');assert.equal((await manifest()).egress.length,2);assert(await p.isVisible('#q-route-output-status'));
+  await p.click('#q-route-check');await p.waitForSelector('#q-route-review:visible');
+  assert(!await p.locator('#q-route-validation').evaluate(n=>n.classList.contains('q-route-invalid')));assert(!await p.isVisible('#q-route-output-status'));
+  const previewBaseline=previewPosts.length;
   await p.click('#q-route-add-rule');assert(await p.isDisabled('#q-route-check'));
   const last=p.locator('[data-plan-rule="3"]');await last.locator('[data-plan-field="egress"]').selectOption("block");
   await last.locator('[data-plan-field="domains"]').fill("example.org");
   await last.locator('[data-plan-field="cidrs"]').fill("203.0.113.7/24");assert(await p.isDisabled('#q-route-check'));
-  await p.evaluate(()=>document.querySelector('#q-route-check').dispatchEvent(new Event('click')));assert.equal(previewPosts.length,0);
+  await p.evaluate(()=>document.querySelector('#q-route-check').dispatchEvent(new Event('click')));assert.equal(previewPosts.length,previewBaseline);
   await last.locator('[data-plan-field="cidrs"]').fill("203.0.113.7\n2001:db8::/32");
   assert.deepEqual((await manifest()).rules[3].cidrs,["203.0.113.7/32","2001:db8::/32"]);assert(!await p.isDisabled('#q-route-check'));
   await last.locator('[data-plan-field="domains"]').fill("gemini.google.com");assert(await p.isDisabled('#q-route-check'));
   await last.locator('[data-plan-field="domains"]').fill("example.org");
   await p.click('[data-plan-rule="3"] [data-plan-move="-1"]');assert.deepEqual((await manifest()).rules.map(r=>r.egress),["us","direct","block","fi"]);
-  await p.click('#q-route-add-rule');await p.click('[data-plan-rule="4"] [data-plan-delete-rule]');assert.equal((await manifest()).rules.length,4);
+  await p.click('#q-route-add-rule');await p.click('[data-plan-rule="4"] [data-plan-delete-rule]');assert.equal((await manifest()).rules.length,4);assert.equal(await p.evaluate(()=>document.activeElement.closest("[data-plan-rule]")?.dataset.planRule),"3");assert(await p.evaluate(()=>document.activeElement.hasAttribute("data-plan-delete-rule")));
   // Expert JSON import rejects duplicates, unknown keys and undefined exits, preserves optional fields and order.
   const beforeImport=await manifest();
   await p.locator('#q-route-import').locator('..').locator('..').locator('summary').click();
@@ -98,13 +112,13 @@ async function run(){
   await p.locator('#q-route-import').locator('..').locator('..').locator('summary').click();
   // The actual preview call serializes the form and returns exact compiler parity.
   await p.click('#q-route-check');await p.waitForSelector('#q-route-review:visible');
-  const result=JSON.parse(await p.textContent('#q-route-result'));assert.deepEqual(previewPosts,[beforeImport]);
+  const result=JSON.parse(await p.textContent('#q-route-result'));assert.deepEqual(previewPosts.slice(previewBaseline),[beforeImport]);
   const independent=await p.evaluate(async body=>{const base=document.querySelector('meta[name=base-path]').content,csrf=document.querySelector('meta[name=csrf-token]').content;return (await (await fetch(base+'api/attached/sidecar/preview',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify(body)})).json()).result},beforeImport);
   assert.deepEqual(result,independent);assert.match(result.hash,/^[a-f0-9]{64}$/);
   assert.deepEqual(result.config.routing.rules.map(r=>r.outboundTag),["us","direct","block","block","fi","direct"]);
   assert.equal(result.config.routing.domainStrategy,"AsIs");assert.equal(result.apply_available,false);assert.equal(result.mutates_host,false);
-  assert.deepEqual(await service.counts(),nativeBefore);assert.deepEqual(previewPosts,[beforeImport,beforeImport]);
-  for(const width of [1440,768,390,360]) {
+  assert.deepEqual(await service.counts(),nativeBefore);assert.deepEqual(previewPosts.slice(previewBaseline),[beforeImport,beforeImport]);
+  for(const width of [1440,1024,768,390,360]) {
     await p.setViewportSize({width,height:width===1440?1000:844});
     const dimensions=await p.locator('#q-modal').evaluate(dialog=>({overflow:dialog.scrollWidth>dialog.clientWidth+1,visible:dialog.getBoundingClientRect().width<=innerWidth}));
     assert.deepEqual(dimensions,{overflow:false,visible:true});
@@ -167,15 +181,22 @@ async function run(){
     await p.waitForSelector('#q-error:visible');assert(await p.isDisabled('#q-route-check'));
     assert(!await p.isVisible('#q-route-review'));assert(!await p.isVisible('#q-route-result-details'));assert.equal(await p.textContent('#q-route-result'),"");assert.equal(await p.textContent('#q-route-review'),"");
     assert((await p.textContent('#q-route-validation')).includes('повторно'));assert.deepEqual(await manifest(),expected);
+    assert(await p.isVisible('#q-route-stale'));assert((await p.textContent('#q-route-stale')).includes('заблокировано'));
+    assert(await p.locator('.q-route-editor').evaluate(editor=>[...editor.querySelectorAll('input,select,button')].every(control=>control.disabled)&&[...editor.querySelectorAll('textarea')].every(control=>control.readOnly)));
+    assert(!await p.locator('#q-route-port').isEditable());assert(!await p.isDisabled('#q-close'));assert(!await p.isDisabled('#q-route-draft'));
   };
-  async function refreshRouteDraft(expected){await restoreClock();await p.click('#q-close');await p.click('#q-refresh');await p.waitForSelector('#q-route-plan:visible');await p.click('#q-route-plan');assert.deepEqual(await manifest(),expected);assert(!await p.isVisible('#q-route-review'))}
+  async function refreshRouteDraft(expected){await restoreClock();await p.click('#q-close');await p.click('#q-refresh');await p.waitForSelector('#q-route-plan:visible');await p.click('#q-route-plan');assert.deepEqual(await manifest(),expected);assert(!await p.isVisible('#q-route-review'));assert(!await p.isVisible('#q-route-stale'));assert(await p.locator('#q-route-port').isEditable());assert.equal(await p.locator('#q-route-port').inputValue(),String(expected.listen_port))}
+  await p.fill('#q-route-port','19123');const ttlDraft=await manifest();assert.equal(ttlDraft.listen_port,19123);
   await p.click('#q-route-check');await p.waitForSelector('#q-route-review:visible');await p.click('#q-route-result-details summary');
-  await expireClock();await assertExpired(draftBeforeBoundary);const expiredPosts=previewPosts.length;
+  // Input arrives after rights expire but before the timer callback: no phantom edit.
+  await p.evaluate(()=>{window.__routeClock=Date.now.bind(Date);Date.now=()=>window.__routeClock()+120001;const port=document.querySelector('#q-route-port');port.value='19234';port.dispatchEvent(new Event('input',{bubbles:true}))});
+  await assertExpired(ttlDraft);assert.equal(await p.locator('#q-route-port').inputValue(),"19123");const expiredPosts=previewPosts.length;
+  if(process.env.WDTT_SCREENSHOT_DIR){await p.locator('#q-route-stale').evaluate(n=>n.scrollIntoView({block:'start'}));await p.screenshot({path:path.join(process.env.WDTT_SCREENSHOT_DIR,'routing-ux-stale-mobile.png'),animations:'disabled'});}
   await p.evaluate(()=>document.querySelector('#q-route-check').dispatchEvent(new Event('click')));assert.equal(previewPosts.length,expiredPosts);
-  await refreshRouteDraft(draftBeforeBoundary);await p.click('#q-route-check');await p.waitForSelector('#q-route-review:visible');
+  await refreshRouteDraft(ttlDraft);await p.click('#q-route-check');await p.waitForSelector('#q-route-review:visible');
   await p.route('**/api/attached/sidecar/preview',async route=>{const upstream=await route.fetch();await expireClock();await route.fulfill({response:upstream})},{times:1});
   const expiredReceipt=p.waitForResponse(response=>response.url().endsWith('/api/attached/sidecar/preview'));
-  await p.click('#q-route-check');await expiredReceipt;await assertExpired(draftBeforeBoundary);await refreshRouteDraft(draftBeforeBoundary);
+  await p.click('#q-route-check');await expiredReceipt;await assertExpired(ttlDraft);await refreshRouteDraft(ttlDraft);
   // Capability denial from a current overview also blocks programmatic clicks.
   await p.click('#q-close');
   await p.route('**/api/attached/overview',async route=>{const res=await route.fetch(),body=await res.json();body.result.deployment.capabilities.routing.preview=false;await route.fulfill({response:res,json:body})},{times:1});
@@ -183,7 +204,7 @@ async function run(){
   const blockedPreviewCount=previewPosts.length;
   await p.evaluate(()=>document.querySelector('#q-route-plan').dispatchEvent(new Event('click')));assert(!await p.locator('#q-modal').evaluate(d=>d.open));assert.equal(previewPosts.length,blockedPreviewCount);
   await p.click('#q-refresh');await p.waitForSelector('#q-route-plan:visible');await p.click('#q-route-plan');
-  console.log('Visual Attached routing editor PASS: real compiler parity; all four selectors; rule add/delete/reorder; connector absence/referenced delete; invalid CIDR/duplicate/import; exact 16384/16385 HTTP boundary, integer import, pretty roundtrip, stale receipt/TTL/capability denial; 4 viewport widths; no native operations or Apply.');
+  console.log('Visual Attached routing editor PASS: real compiler parity; all four selectors; rule add/delete/reorder; connector absence/referenced delete; invalid CIDR/duplicate/import; exact 16384/16385 HTTP boundary, integer import, pretty roundtrip, stale receipt/TTL/capability denial; 5 viewport widths; locked stale fields preserve draft, mobile inline errors, successful preview style, keyboard focus after both deletions; no native operations or Apply.');
   if(process.argv.includes("--routing-only")) {assert.deepEqual(errors,[]);assert.deepEqual(external,[]);assert.deepEqual(await service.counts(),nativeBefore);await c.close();return;}
   await p.click("#q-close");
   await p.click("a[href='#users']");await p.waitForSelector("#q-sort");
