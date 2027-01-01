@@ -2622,24 +2622,223 @@
 
     const isolatedPlanButton = $("#q-route-plan");
     const previewAllowed = () => !saving && !$("#q-refresh").disabled && requireManagement() && capabilities.routing?.preview === true;
+    const planFields = {domains:"Домены",cidrs:"IP / CIDR",geosite:"GeoSite",geoip:"GeoIP"};
+    const planName = name => typeof name === "string" && name===name.trim() && /^[A-Za-z0-9_-]{1,32}$/.test(name);
+    const planPort = port => Number.isInteger(port) && port >= 1024 && port <= 65535;
+    const planBytes = text => new TextEncoder().encode(text).length;
+    const planTargets = plan => ["direct","block",...plan.egress.map(item=>item.name)];
+    const planTargetLabel = tag => tag === "direct" ? "Напрямую (сервер)" : tag === "block" ? "Блокировать" : tag;
+    const targetOptions = (plan,tag) => planTargets(plan).map(value=>`<option value="${escapeHtml(value)}" ${value===tag?"selected":""}>${escapeHtml(planTargetLabel(value))}</option>`).join("");
+    const newPlan = () => ({version:1,mode:"standalone",listen_port:17890,default:"direct",egress:[],rules:[]});
+    let routeDraft = newPlan();
+    const planAssert = (ok,reason) => { if (!ok) throw new Error(reason); };
+    function planObject(value,allowed,required=allowed) {
+      planAssert(value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every(key=>allowed.includes(key)) && required.every(key=>Object.hasOwn(value,key)),"Неизвестные или отсутствующие поля JSON.");
+    }
+    function planList(value,limit,field) { planAssert(Array.isArray(value) && value.length<=limit,`${field}: максимум ${limit} элементов.`); return value; }
+    function ipv4Number(text) {
+      const parts=text.split(".");
+      if(parts.length!==4 || !parts.every(part=>/^(0|[1-9][0-9]{0,2})$/.test(part) && Number(part)<=255)) return null;
+      return parts.reduce((value,part)=>(value<<8n)+BigInt(part),0n);
+    }
+    function planNetwork(value) {
+      planAssert(typeof value==="string" && value===value.trim() && /^[0-9A-Fa-f:.]+\/[0-9.]+$/.test(value),"Укажите IP или CIDR без диапазонов и зон.");
+      const [address,mask]=value.split("/");
+      const v4=ipv4Number(address), bits=v4===null?128:32;
+      let number=v4;
+      if(v4===null) {
+        planAssert(address.includes(":"),"Неверный IP-адрес.");
+        let canonical;
+        try { canonical=new URL(`http://[${address}]/`).hostname.slice(1,-1); }
+        catch (_) { throw new Error("Неверный IPv6-адрес."); }
+        const [left,right]=canonical.split("::"), a=left?left.split(":"):[], b=right?right.split(":"):[];
+        const groups=right===undefined?a:[...a,...Array(8-a.length-b.length).fill("0"),...b];
+        number=groups.reduce((n,part)=>(n<<16n)+BigInt("0x"+part),0n);
+      }
+      let prefix=/^[0-9]+$/.test(mask)?Number(mask):NaN;
+      if(bits===32 && !Number.isInteger(prefix)) {
+        let dotted=ipv4Number(mask);
+        planAssert(dotted!==null,"Неверная маска IPv4.");
+        if(dotted!==0n && (dotted&0x80000000n)===0n) dotted=0xffffffffn^dotted;
+        const binary=dotted.toString(2).padStart(32,"0");
+        planAssert(/^1*0*$/.test(binary),"Непрерывная маска IPv4 обязательна.");
+        prefix=binary.indexOf("0")===-1?32:binary.indexOf("0");
+      }
+      planAssert(Number.isInteger(prefix) && prefix>0 && prefix<=bits,"Недопустимый префикс. Трафик без совпадений задаётся отдельно.");
+      const hostBits=BigInt(bits-prefix);
+      planAssert(((number>>hostBits)<<hostBits)===number,"CIDR должен начинаться с адреса сети; для одного IP используйте /32 или /128.");
+      return `${bits}:${number}/${prefix}`;
+    }
+    function validateRoutePlan(plan) {
+      planObject(plan,["version","mode","listen_port","default","egress","rules"]);
+      planAssert(plan.version===1 && plan.mode==="standalone","Только schema 1 отдельного плана (standalone).");
+      planAssert(planPort(plan.listen_port),"Порт плана: целое число 1024–65535.");
+      const names=new Set(["direct","block","inbound"]), ports=new Set([plan.listen_port]);
+      for(const entry of planList(plan.egress,16,"Выходы")) {
+        planObject(entry,["name","kind","port"]);
+        planAssert(planName(entry.name) && !names.has(entry.name),"Тег выхода: 1–32 латинских символа, цифры, _ или -, без повторов и зарезервированных имён.");
+        planAssert(["socks","http","warp"].includes(entry.kind),"Недопустимый вид локального прокси.");
+        planAssert(planPort(entry.port) && !ports.has(entry.port),"Порты должны быть целыми, от 1024 до 65535, без повторов.");
+        names.add(entry.name); ports.add(entry.port);
+      }
+      names.delete("inbound");
+      planAssert(names.has(plan.default),"Выберите существующий выход для трафика без совпадений.");
+      const seen=new Set();
+      for(const [index,rule] of planList(plan.rules,64,"Правила").entries()) {
+        try {
+          planObject(rule,["egress",...Object.keys(planFields)],["egress"]);
+          planAssert(names.has(rule.egress),"Выход отсутствует в черновике.");
+          let matches=0;
+          for(const [field,title] of Object.entries(planFields)) {
+            for(const value of planList(Object.hasOwn(rule,field)?rule[field]:[],128,title)) {
+              let key=value;
+              if(field==="domains") {
+                planAssert(typeof value==="string" && value===value.trim() && value.length<=253,"Укажите обычный домен (IDN — punycode).");
+                key=value.toLowerCase().replace(/\.+$/,"");
+                planAssert(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(key) && ipv4Number(key)===null,"Ожидается домен без URL, маски, regexp или IP.");
+              } else if(field==="cidrs") key=planNetwork(value);
+              else planAssert(planName(value),"Geo-категория: тег без префикса, 1–32 ASCII символа (буквы, цифры, _ или -).");
+              const selector=field+":"+key;
+              planAssert(!seen.has(selector),"Повторяющийся селектор; проверьте приоритет.");
+              seen.add(selector); matches++;
+            }
+          }
+          planAssert(matches>0,"Укажите хотя бы один домен, IP/CIDR или Geo-тег.");
+        } catch(error) { throw new Error(`Правило ${index+1}: ${error.message}`); }
+      }
+      planAssert(planBytes(JSON.stringify(plan))<=262144,"JSON превышает 256 КиБ.");
+    }
+    function importRoutePlan(text) {
+      planAssert(planBytes(text)<=262144,"JSON превышает 256 КиБ.");
+      const plan=JSON.parse(text); // Validate syntax first; detect duplicate object keys before reserializing.
+      const tokens=text.match(/"(?:\\.|[^"\\])*"|[{}\[\]:,]/gs)||[], stack=[];
+      tokens.forEach((token,index)=>{
+        if(token==="{") stack.push(new Set()); else if(token==="[") stack.push(null);
+        else if(token==="}" || token==="]") stack.pop();
+        else if(token[0]==='"' && tokens[index+1]===":" && stack.at(-1)) {
+          const key=JSON.parse(token), keys=stack.at(-1);
+          planAssert(!keys.has(key),"Повторяющийся ключ JSON."); keys.add(key);
+        }
+      });
+      validateRoutePlan(plan); return plan;
+    }
+    const regionalTag = region => {
+      const matches=routeDraft.egress.filter(entry=>entry.name.toLowerCase()===region);
+      return matches.length===1?matches[0].name:null;
+    };
+    const planPresets = [
+      {name:"Россия · GeoIP ru",region:"ru",rule:()=>({egress:regionalTag("ru")||"direct",geoip:["ru"]})},
+      {name:"FI · GeoSite ru-blocked",region:"fi",rule:()=>regionalTag("fi") && ({egress:regionalTag("fi"),geosite:["ru-blocked"]})},
+      {name:"US · Gemini",region:"us",rule:()=>regionalTag("us") && ({egress:regionalTag("us"),domains:["gemini.google.com","generativelanguage.googleapis.com"]})}
+    ];
     isolatedPlanButton.onclick = () => {
       if (!previewAllowed()) return;
-      const current = open("План отдельной маршрутизации", `<p>Это только черновик отдельного qWDTT-процесса. Подключённая панель не может менять общий Xray, устанавливать WARP или обновлять файлы хоста. Для применения нужен выделенный контроллер, который пока не подключён.</p><label>Черновик маршрута<textarea id="q-route-draft" rows="12" spellcheck="false"></textarea></label><button id="q-route-check" class="q-primary" type="button">Проверить черновик</button><pre id="q-route-result"></pre>`);
-      $("#q-route-draft").value = JSON.stringify({version:1,mode:"standalone",listen_port:17890,default:"direct",egress:[],rules:[{egress:"block",domains:["example.org"],geosite:[],geoip:[]}]}, null, 2);
-      $("#q-route-draft").oninput = () => { $("#q-route-result").textContent = ""; };
-      $("#q-route-check").onclick = async () => {
-        if (!previewAllowed()) return;
-        const draft = $("#q-route-draft").value;
-        const button = $("#q-route-check"); button.disabled = true;
-        try {
-          const result = await attachedRequest("sidecar/preview", JSON.parse(draft));
-          if (current !== generation || !modal.open || $("#q-route-draft").value !== draft || !previewAllowed()) return;
-          $("#q-route-result").textContent = JSON.stringify(result, null, 2);
-        } catch(error) { if (current === generation && modal.open) message.textContent = error.message; }
-        finally { if (current === generation && modal.open && previewAllowed()) button.disabled = false; }
+      const current = open("Конструктор маршрутов", `<div class="q-route-editor">
+        <section class="q-route-banner"><span class="q-tag">Черновик · только проверка</span><strong>Правила отдельного процесса, не действующая сеть</strong><p>Общий Xray, 3x-ui, WARP, DNS и GeoFiles не меняются. Для применения нужен выделенный контроллер. Черновик хранится в памяти страницы до её перезагрузки.</p></section>
+        <section class="q-route-section"><div class="q-between"><h3>1. Выходы плана</h3><span class="q-tag">Только 127.0.0.1</span></div>
+          <div class="q-route-fields"><label>Если правило не совпало<select id="q-route-default"></select></label><label>Порт отдельного TCP-входа<input id="q-route-port" type="number" min="1024" max="65535" step="1"></label></div>
+          <div class="q-route-outgoing" id="q-route-egress"></div><p id="q-route-regions"></p>
+          <details class="q-route-sub"><summary>Добавить заранее подготовленный локальный выход</summary><p>Только описание прокси для проверки плана, без настройки или проверки доступности. Назовите FI, US или RU для регионального шаблона; страна по имени не определяется.</p>
+            <div class="q-route-fields q-route-new-egress"><label>Тег<input id="q-route-egress-name" maxlength="32" placeholder="fi"></label><label>Тип<select id="q-route-egress-kind"><option value="socks">SOCKS5</option><option value="http">HTTP</option><option value="warp">WARP (готовый SOCKS)</option></select></label><label>Локальный порт<input id="q-route-egress-port" type="number" min="1024" max="65535" step="1" placeholder="1024–65535"></label><button id="q-route-add-egress" type="button">Добавить выход в план</button></div>
+          </details></section>
+        <section class="q-route-section"><div class="q-between"><h3>2. Правила по приоритету</h3><span id="q-route-rule-count" class="q-tag"></span></div><p>Сверху вниз: первое совпадение побеждает. Исключения выше общих правил. Домены, IP и Geo-категории в одной строке работают как «ИЛИ». Для IP-правил домены не резолвятся (AsIs).</p>
+          <div class="q-route-presets" id="q-route-presets"></div><p class="q-route-note">Шаблоны — примеры. Наличие Geo-категорий и выходов не проверено; Gemini-список не исчерпывающий. FI/US доступны после явного задания соответствующего тега.</p>
+          <div id="q-route-rules" class="q-route-rules"></div><button id="q-route-add-rule" type="button" class="q-primary">+ Добавить вручную</button></section>
+        <section class="q-route-section"><div class="q-between"><h3>3. Проверка черновика</h3><span class="q-tag">Без применения</span></div><p id="q-route-validation" role="status" aria-live="polite"></p><button id="q-route-check" class="q-primary" type="button">Проверить черновик</button><div id="q-route-review" class="q-route-review" role="status" hidden></div>
+          <details class="q-route-sub"><summary>Экспертный JSON · просмотр и импорт</summary><label>Текущий план (копируйте для экспорта)<textarea id="q-route-draft" rows="8" spellcheck="false" readonly></textarea></label><label>Вставьте JSON версии 1<textarea id="q-route-import" rows="5" maxlength="262144" spellcheck="false" placeholder="Без паролей и адресов удалённых серверов"></textarea></label><button id="q-route-import-button" type="button">Заменить черновик из JSON</button><small id="q-route-import-status" role="status"></small></details>
+          <details id="q-route-result-details" class="q-route-sub" hidden><summary>Проверенный манифест и конфигурация Xray</summary><pre id="q-route-result"></pre></details>
+        </section></div>`);
+      let inflight=false;
+      const button=$("#q-route-check"), validation=$("#q-route-validation"), rules=$("#q-route-rules");
+      const alive=()=>current===generation && modal.open;
+      const updatePreview=()=>{
+        $("#q-route-draft").value=JSON.stringify(routeDraft,null,2);
+        $("#q-route-result").textContent=""; $("#q-route-result-details").hidden=true; $("#q-route-review").hidden=true;
+        let ok=true; try { validateRoutePlan(routeDraft); validation.textContent="Черновик готов к проверке."; }
+        catch(error) { ok=false; validation.textContent=error.message; }
+        validation.classList.toggle("q-route-invalid",!ok); button.disabled=!ok || inflight || !previewAllowed();
       };
+      const fieldList=(rule,key)=>Array.isArray(rule[key])?rule[key]:[];
+      const describe=rule=>Object.entries(planFields).flatMap(([key,title])=>fieldList(rule,key).length?[`${title}: ${fieldList(rule,key).join(", ")}`]:[]).join(" · ") || "Укажите условия";
+      function render(openRule=null) {
+        $("#q-route-port").value=routeDraft.listen_port;
+        $("#q-route-default").innerHTML=targetOptions(routeDraft,routeDraft.default);
+        $("#q-route-egress").innerHTML=`<div class="q-route-output"><strong>Напрямую</strong><small>План: direct</small></div><div class="q-route-output"><strong>Блокировать</strong><small>План: block</small></div>`+routeDraft.egress.map((entry,i)=>`<div class="q-route-output"><strong>${escapeHtml(entry.name)}</strong><small>${escapeHtml(entry.kind.toUpperCase())} · 127.0.0.1:${entry.port} · не проверен</small><button type="button" data-plan-delete-egress="${i}" aria-label="Удалить выход ${escapeHtml(entry.name)}" title="Удалить выход">Удалить</button></div>`).join("");
+        $("#q-route-regions").textContent=`RU: ${regionalTag("ru") ? "тег в плане" : "прямой выход (страна не подтверждена)"} · FI: ${regionalTag("fi")?"тег в плане, не проверен":"нет однозначного выхода"} · US: ${regionalTag("us")?"тег в плане, не проверен":"нет однозначного выхода"}`;
+        $("#q-route-presets").innerHTML=planPresets.map((preset,i)=>`<button type="button" data-plan-preset="${i}" ${!preset.rule()||routeDraft.rules.length>=64?"disabled":""}>${escapeHtml(preset.name)}${!preset.rule()?" · нет выхода":""}</button>`).join("");
+        $("#q-route-rule-count").textContent=`${routeDraft.rules.length} / 64`;
+        $("#q-route-add-rule").disabled=routeDraft.rules.length>=64;
+        $("#q-route-add-egress").disabled=routeDraft.egress.length>=16;
+        rules.innerHTML=routeDraft.rules.map((rule,i)=>`<article class="q-route-rule" data-plan-rule="${i}"><div class="q-route-rule-head"><span class="q-route-order" aria-label="Приоритет ${i+1}">${i+1}</span><div><strong data-plan-target>${escapeHtml(planTargetLabel(rule.egress))}</strong><small data-plan-summary>${escapeHtml(describe(rule))}</small></div><div class="q-route-order-actions"><button type="button" data-plan-move="-1" aria-label="Правило ${i+1} выше" ${i===0?"disabled":""}>↑</button><button type="button" data-plan-move="1" aria-label="Правило ${i+1} ниже" ${i===routeDraft.rules.length-1?"disabled":""}>↓</button><button type="button" data-plan-delete-rule aria-label="Удалить правило ${i+1}">Удалить</button></div></div><details ${i===openRule?"open":""}><summary>Условия и направление</summary><div class="q-route-fields"><label>Направить через<select data-plan-field="egress">${targetOptions(routeDraft,rule.egress)}</select></label><span class="q-route-note">Любое совпадение в строке</span>${Object.entries(planFields).map(([field,title])=>`<label>${title}<textarea data-plan-field="${field}" rows="2" spellcheck="false" placeholder="${({domains:"example.org",cidrs:"203.0.113.7 / 203.0.113.0/24",geosite:"ru-blocked",geoip:"ru"})[field]}">${escapeHtml(fieldList(rule,field).join("\n"))}</textarea></label>`).join("")}</div></details></article>`).join("") || `<p>Пока нет правил. Все совпадения отсутствуют, действует выбранный выход по умолчанию.</p>`;
+        updatePreview();
+      }
+      function addRule(rule) { if(routeDraft.rules.length>=64) return; routeDraft.rules.push(rule); render(routeDraft.rules.length-1); }
+      function canEdit() { return alive() && previewAllowed(); }
+      $("#q-route-default").onchange=event=>{ if(!canEdit()) return; routeDraft.default=event.target.value; updatePreview(); };
+      $("#q-route-port").oninput=event=>{ if(!canEdit()) return; routeDraft.listen_port=event.target.valueAsNumber || 0; updatePreview(); };
+      $("#q-route-add-rule").onclick=()=>{ if(canEdit()) addRule({egress:routeDraft.default,domains:[],cidrs:[],geosite:[],geoip:[]}); };
+      $("#q-route-presets").onclick=event=>{ const item=event.target.closest("[data-plan-preset]"); if(!item||!canEdit())return; const rule=planPresets[Number(item.dataset.planPreset)]?.rule(); if(rule) addRule(rule); };
+      $("#q-route-add-egress").onclick=()=>{
+        if(!canEdit())return;
+        const name=$("#q-route-egress-name").value.trim(), kind=$("#q-route-egress-kind").value, port=$("#q-route-egress-port").valueAsNumber;
+        try {
+          // Validate the new connector independently, so incomplete rules can still be edited.
+          validateRoutePlan({...routeDraft,rules:[],egress:[...routeDraft.egress,{name,kind,port}]});
+          routeDraft.egress.push({name,kind,port}); $("#q-route-egress-name").value=""; $("#q-route-egress-port").value=""; render();
+        } catch(error) { validation.textContent=error.message; validation.classList.add("q-route-invalid"); }
+      };
+      $("#q-route-egress").onclick=event=>{
+        const item=event.target.closest("[data-plan-delete-egress]"); if(!item||!canEdit())return;
+        const i=Number(item.dataset.planDeleteEgress), entry=routeDraft.egress[i]; if(!entry)return;
+        if(routeDraft.default===entry.name || routeDraft.rules.some(rule=>rule.egress===entry.name)) { validation.textContent="Сначала измените правила и выход по умолчанию, использующие этот тег."; validation.classList.add("q-route-invalid"); return; }
+        routeDraft.egress.splice(i,1); render();
+      };
+      rules.oninput=event=>{
+        const article=event.target.closest("[data-plan-rule]"), field=event.target.dataset.planField;
+        if(!article||!field||!canEdit())return;
+        const rule=routeDraft.rules[Number(article.dataset.planRule)]; if(!rule)return;
+        if(field==="egress") rule.egress=event.target.value;
+        else if(Object.hasOwn(planFields,field)) {
+          let values=event.target.value.split(/[\n,]+/).map(value=>value.trim()).filter(Boolean);
+          if(field==="cidrs") values=values.map(value=>value.includes("/")?value:value+(value.includes(":")?"/128":"/32"));
+          if(values.length || Object.hasOwn(rule,field)) rule[field]=values;
+        }
+        article.querySelector("[data-plan-target]").textContent=planTargetLabel(rule.egress);
+        article.querySelector("[data-plan-summary]").textContent=describe(rule); updatePreview();
+      };
+      rules.onclick=event=>{
+        const article=event.target.closest("[data-plan-rule]"); if(!article||!canEdit())return;
+        const i=Number(article.dataset.planRule), item=event.target.closest("[data-plan-move],[data-plan-delete-rule]"); if(!item)return;
+        if(item.hasAttribute("data-plan-delete-rule")) { routeDraft.rules.splice(i,1); render(); return; }
+        const next=i+Number(item.dataset.planMove); if(next<0||next>=routeDraft.rules.length)return;
+        [routeDraft.rules[i],routeDraft.rules[next]]=[routeDraft.rules[next],routeDraft.rules[i]]; render(next);
+        const moved=rules.querySelector(`[data-plan-rule="${next}"]`);
+        (moved.querySelector(`[data-plan-move="${item.dataset.planMove}"]:not(:disabled)`) || moved.querySelector("summary"))?.focus();
+      };
+      $("#q-route-import-button").onclick=()=>{
+        if(!canEdit())return;
+        const status=$("#q-route-import-status");
+        try { routeDraft=importRoutePlan($("#q-route-import").value); $("#q-route-import").value=""; render(); status.textContent="Черновик заменён. Проверьте порядок и выходы."; }
+        catch(error) { status.textContent=error instanceof SyntaxError?"Некорректный JSON.":error.message; }
+      };
+      button.onclick=async()=>{
+        if(!canEdit()||inflight)return;
+        try { validateRoutePlan(routeDraft); } catch(error) { validation.textContent=error.message; return; }
+        const draft=JSON.stringify(routeDraft); inflight=true; button.disabled=true;
+        $("#q-route-result").textContent=""; $("#q-route-result-details").hidden=true; $("#q-route-review").hidden=true;
+        validation.textContent="Проверяем черновик…";
+        try {
+          const result=await attachedRequest("sidecar/preview",JSON.parse(draft));
+          if(!alive() || JSON.stringify(routeDraft)!==draft || !previewAllowed())return;
+          planAssert(result?.mutates_host===false && result.apply_available===false,"API не подтвердил безопасную проверку.");
+          $("#q-route-result").textContent=JSON.stringify(result,null,2); $("#q-route-result-details").hidden=false;
+          const review=$("#q-route-review"); review.textContent="Черновик проверен. Маршруты сервера не изменены."+(typeof result.hash==="string" && /^[0-9a-f]{64}$/.test(result.hash)?" SHA-256: "+result.hash:""); review.hidden=false;
+          validation.textContent="Проверка успешна; применение недоступно.";
+        } catch(error) { if(alive() && JSON.stringify(routeDraft)===draft) validation.textContent=error.message; }
+        finally { inflight=false; if(alive() && previewAllowed()) { try {validateRoutePlan(routeDraft); button.disabled=false;} catch (_) {button.disabled=true;} } }
+      };
+      render();
     };
-
     async function exportProfile(user) {
       if (saving || $("#q-refresh").disabled || !requireManagement("export_profile")) return;
       const current = open(label(user), "<p>Получаем профиль…</p>");

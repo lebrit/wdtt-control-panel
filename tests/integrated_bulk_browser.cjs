@@ -61,6 +61,83 @@ async function run(){
   await p.click("#q-route-plan");await p.click("#q-route-check");await p.waitForFunction(()=>document.querySelector("#q-route-result").textContent.includes('"apply_available": false'));
   const draft=JSON.parse(await p.textContent("#q-route-result"));assert.equal(draft.mutates_host,false);assert.equal(draft.normalized.mode,"standalone");assert.equal(draft.config.inbounds[0].listen,"127.0.0.1");
   assert.deepEqual(await service.counts(),nativeBefore);assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+  // Visual draft: actual strict WSGI endpoint, synthetic egress definitions only.
+  const previewPosts=[];
+  p.on("request",r=>{if(r.method()==="POST" && r.url().endsWith("/api/attached/sidecar/preview"))previewPosts.push(r.postDataJSON())});
+  const manifest=async()=>JSON.parse(await p.locator("#q-route-draft").inputValue());
+  assert(await p.locator('[data-plan-preset="1"]').isDisabled());assert(await p.locator('[data-plan-preset="2"]').isDisabled());
+  assert.equal(await p.locator('.q-route-editor button').filter({hasText:/Применить/}).count(),0);
+  await p.locator('.q-route-new-egress').locator('..').locator('summary').click();
+  async function addOutput(tag,kind,port){await p.fill("#q-route-egress-name",tag);await p.selectOption("#q-route-egress-kind",kind);await p.fill("#q-route-egress-port",String(port));await p.click("#q-route-add-egress")}
+  await addOutput("fi","socks",21080);await addOutput("us","http",21081);await addOutput("invalid-port","socks",21081);
+  assert.deepEqual((await manifest()).egress,[{name:"fi",kind:"socks",port:21080},{name:"us",kind:"http",port:21081}]);
+  await p.locator('.q-route-new-egress').locator('..').locator('summary').click();
+  for(const i of [0,1,2])await p.click(`[data-plan-preset="${i}"]`);
+  assert.deepEqual((await manifest()).rules.map(r=>r.egress),["direct","fi","us"]);
+  await p.click('[data-plan-rule="2"] [data-plan-move="-1"]');await p.click('[data-plan-rule="1"] [data-plan-move="-1"]');
+  assert.deepEqual((await manifest()).rules.map(r=>r.egress),["us","direct","fi"]);
+  await p.click('[data-plan-delete-egress="0"]');assert.equal((await manifest()).egress.length,2);
+  await p.click('#q-route-add-rule');assert(await p.isDisabled('#q-route-check'));
+  const last=p.locator('[data-plan-rule="3"]');await last.locator('[data-plan-field="egress"]').selectOption("block");
+  await last.locator('[data-plan-field="domains"]').fill("example.org");
+  await last.locator('[data-plan-field="cidrs"]').fill("203.0.113.7/24");assert(await p.isDisabled('#q-route-check'));
+  await p.evaluate(()=>document.querySelector('#q-route-check').dispatchEvent(new Event('click')));assert.equal(previewPosts.length,0);
+  await last.locator('[data-plan-field="cidrs"]').fill("203.0.113.7\n2001:db8::/32");
+  assert.deepEqual((await manifest()).rules[3].cidrs,["203.0.113.7/32","2001:db8::/32"]);assert(!await p.isDisabled('#q-route-check'));
+  await last.locator('[data-plan-field="domains"]').fill("gemini.google.com");assert(await p.isDisabled('#q-route-check'));
+  await last.locator('[data-plan-field="domains"]').fill("example.org");
+  await p.click('[data-plan-rule="3"] [data-plan-move="-1"]');assert.deepEqual((await manifest()).rules.map(r=>r.egress),["us","direct","block","fi"]);
+  await p.click('#q-route-add-rule');await p.click('[data-plan-rule="4"] [data-plan-delete-rule]');assert.equal((await manifest()).rules.length,4);
+  // Expert JSON import rejects duplicates, unknown keys and undefined exits, preserves optional fields and order.
+  const beforeImport=await manifest();
+  await p.locator('#q-route-import').locator('..').locator('..').locator('summary').click();
+  for(const bad of [JSON.stringify({...beforeImport,unknown:"reject"}),JSON.stringify({...beforeImport,default:"missing"}),JSON.stringify(beforeImport).replace('"version":1','"version":1,"version":1'),JSON.stringify({...beforeImport,rules:[{egress:"direct",geoip:["ru\n"]}]}),JSON.stringify({...beforeImport,rules:[{egress:"direct",domains:["example.org\n"]}]})]) {
+    await p.fill('#q-route-import',bad);await p.click('#q-route-import-button');assert.deepEqual(await manifest(),beforeImport);assert((await p.textContent('#q-route-import-status')).length>8);
+  }
+  await p.fill('#q-route-import',JSON.stringify(beforeImport));await p.click('#q-route-import-button');assert.deepEqual(await manifest(),beforeImport);
+  await p.locator('#q-route-import').locator('..').locator('..').locator('summary').click();
+  // The actual preview call serializes the form and returns exact compiler parity.
+  await p.click('#q-route-check');await p.waitForSelector('#q-route-review:visible');
+  const result=JSON.parse(await p.textContent('#q-route-result'));assert.deepEqual(previewPosts,[beforeImport]);
+  const independent=await p.evaluate(async body=>{const base=document.querySelector('meta[name=base-path]').content,csrf=document.querySelector('meta[name=csrf-token]').content;return (await (await fetch(base+'api/attached/sidecar/preview',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify(body)})).json()).result},beforeImport);
+  assert.deepEqual(result,independent);assert.match(result.hash,/^[a-f0-9]{64}$/);
+  assert.deepEqual(result.config.routing.rules.map(r=>r.outboundTag),["us","direct","block","block","fi","direct"]);
+  assert.equal(result.config.routing.domainStrategy,"AsIs");assert.equal(result.apply_available,false);assert.equal(result.mutates_host,false);
+  assert.deepEqual(await service.counts(),nativeBefore);assert.deepEqual(previewPosts,[beforeImport,beforeImport]);
+  for(const width of [1440,768,390,360]) {
+    await p.setViewportSize({width,height:width===1440?1000:844});
+    const dimensions=await p.locator('#q-modal').evaluate(dialog=>({overflow:dialog.scrollWidth>dialog.clientWidth+1,visible:dialog.getBoundingClientRect().width<=innerWidth}));
+    assert.deepEqual(dimensions,{overflow:false,visible:true});
+    assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+    if(process.env.WDTT_SCREENSHOT_DIR&&width===1440) {
+      await p.locator('#q-modal').evaluate(d=>d.scrollTop=0);await p.screenshot({path:path.join(process.env.WDTT_SCREENSHOT_DIR,'routing-editor-overview-desktop.png'),animations:'disabled'});
+      await p.locator('[data-plan-rule="2"] summary').click();await p.locator('[data-plan-rule="2"]').evaluate(d=>d.scrollIntoView({block:'start'}));
+      await p.screenshot({path:path.join(process.env.WDTT_SCREENSHOT_DIR,'routing-editor-desktop.png'),animations:'disabled'});
+      await p.locator('[data-plan-rule="2"] summary').click();
+    }
+    if(process.env.WDTT_SCREENSHOT_DIR&&width===390) {await p.locator('#q-route-rules').evaluate(d=>d.scrollIntoView({block:'start'}));await p.screenshot({path:path.join(process.env.WDTT_SCREENSHOT_DIR,'routing-editor-mobile.png'),animations:'disabled'});}
+  }
+  await p.setViewportSize({width:390,height:844});
+  // Editing invalidates prior result; the draft survives closing, never touches any native records.
+  await p.click('[data-plan-rule="0"] summary');await p.locator('[data-plan-rule="0"] [data-plan-field="domains"]').fill('gemini.google.com');
+  assert.equal(await p.isVisible('#q-route-result-details'),false);assert.equal(await p.isVisible('#q-route-review'),false);
+  assert.deepEqual(await service.counts(),nativeBefore);
+  await p.click('#q-close');await p.click('#q-route-plan');assert.equal((await manifest()).rules.length,4);
+  // An old response cannot repopulate the result after editing in flight.
+  await p.click('[data-plan-rule="0"] summary');
+  await p.route('**/api/attached/sidecar/preview',async route=>{
+    const result=await route.fetch();await p.locator('[data-plan-rule="0"] [data-plan-field="domains"]').fill('gemini.google.com\nexample.net');await route.fulfill({response:result});
+  },{times:1});
+  await p.click('#q-route-check');await p.waitForSelector('#q-route-check:enabled');assert(!await p.isVisible('#q-route-review'));
+  // Capability denial from a current overview also blocks programmatic clicks.
+  await p.click('#q-close');
+  await p.route('**/api/attached/overview',async route=>{const res=await route.fetch(),body=await res.json();body.result.deployment.capabilities.routing.preview=false;await route.fulfill({response:res,json:body})},{times:1});
+  await p.click('#q-refresh');await p.waitForSelector('#q-refresh:enabled');assert(!await p.isVisible('#q-route-plan'));
+  const blockedPreviewCount=previewPosts.length;
+  await p.evaluate(()=>document.querySelector('#q-route-plan').dispatchEvent(new Event('click')));assert(!await p.locator('#q-modal').evaluate(d=>d.open));assert.equal(previewPosts.length,blockedPreviewCount);
+  await p.click('#q-refresh');await p.waitForSelector('#q-route-plan:visible');await p.click('#q-route-plan');
+  console.log('Visual Attached routing editor PASS: real compiler parity; all four selectors; rule add/delete/reorder; connector absence/referenced delete; invalid CIDR/duplicate/import; 4 viewport widths; no native operations or Apply.');
+  if(process.argv.includes("--routing-only")) {assert.deepEqual(errors,[]);assert.deepEqual(external,[]);assert.deepEqual(await service.counts(),nativeBefore);await c.close();return;}
   await p.click("#q-close");
   await p.click("a[href='#users']");await p.waitForSelector("#q-sort");
   await p.selectOption("#q-sort","total");await p.selectOption("#q-order","desc");assert((await p.locator(".q-row").first().textContent()).includes("Android"));

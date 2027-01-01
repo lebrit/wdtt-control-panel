@@ -525,9 +525,49 @@ body.attached.light-theme {
 .q-t-item .q-t-bad { color: #e99898; }
 body.attached.light-theme .q-t-item .q-t-bad { color: #a4262c; }
 
-/* Attached route preview remains independent of telemetry and uses CSP-safe CSS. */
-#q-route-draft { width:100%; box-sizing:border-box; }
-#q-route-result { white-space:pre-wrap; overflow-wrap:anywhere; max-height:40vh; overflow:auto; }
+/* Attached visual route preview: draft-only, isolated from the standalone editor. */
+.attached dialog:has(.q-route-editor) { width:min(940px,calc(100vw - 24px)); box-sizing:border-box; }
+.attached dialog:has(.q-route-editor) > .q-between { position:sticky; top:calc(-1 * var(--pad)); z-index:2; margin:calc(-1 * var(--pad)) calc(-1 * var(--pad)) 0; padding:var(--pad) var(--pad) 8px; background:var(--panel); }
+.q-route-section,.q-route-rules,.q-route-rule { scroll-margin-top:70px; }
+.q-route-editor { display:grid; gap:14px; min-width:0; }
+.q-route-editor h3 { margin:0; font-size:16px; }
+.q-route-banner,.q-route-section { display:grid; gap:11px; min-width:0; padding:14px; border:1px solid var(--line); border-radius:12px; background:var(--panel-2); }
+.q-route-banner { border-left:3px solid var(--aqua); }
+.q-route-banner .q-tag { justify-self:start; }
+.q-route-section .q-between { flex-wrap:wrap; }
+.q-route-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; align-items:start; }
+.q-route-fields label,.q-route-sub label { display:grid; gap:5px; min-width:0; color:var(--text); }
+.q-route-editor select,.q-route-editor input,.q-route-editor textarea { width:100%; min-width:0; margin:0; box-sizing:border-box; }
+.q-route-editor textarea { resize:vertical; min-height:64px; font-family:ui-monospace,Consolas,monospace; }
+.q-route-new-egress { grid-template-columns:repeat(3,minmax(0,1fr)); align-items:end; margin-top:10px; }
+.q-route-new-egress button { grid-column:1/-1; justify-self:start; }
+.q-route-outgoing { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(158px,100%),1fr)); gap:8px; }
+.q-route-output { display:grid; gap:5px; border:1px solid var(--line); border-radius:10px; padding:10px; min-width:0; background:var(--panel); }
+.q-route-output small,.q-route-note,.q-route-rule-head small { font-size:12px; color:var(--muted); line-height:1.55; }
+.q-route-output button { justify-self:start; min-height:34px; }
+.q-route-presets,.q-route-order-actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+.q-route-editor button { min-height:40px; white-space:normal; }
+.q-route-rules { display:grid; gap:8px; }
+.q-route-rule { min-width:0; border:1px solid var(--line); border-radius:10px; padding:11px; background:var(--panel); }
+.q-route-rule-head { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:10px; }
+.q-route-order { display:grid; place-items:center; min-width:32px; height:32px; border-radius:9px; color:var(--accent); background:var(--panel-2); border:1px solid var(--line); font-weight:700; }
+.q-route-rule-head strong,.q-route-rule-head small { display:block; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.q-route-order-actions button { padding:0 12px; min-width:42px; }
+.q-route-rule details[open] { border-top:1px solid var(--line); margin-top:10px; }
+.q-route-sub { min-width:0; border-top:1px solid var(--line); }
+.q-route-sub label { margin:8px 0; }
+.q-route-invalid { color:var(--danger)!important; }
+.q-route-review { padding:12px; border:1px solid var(--line); border-left:3px solid var(--aqua); border-radius:10px; overflow-wrap:anywhere; background:var(--panel); }
+#q-route-check,#q-route-add-rule { justify-self:start; }
+#q-route-result { white-space:pre-wrap; overflow-wrap:anywhere; max-height:40vh; overflow:auto; margin:0; font-size:12px; }
+@media (max-width:740px) {
+  .q-route-banner,.q-route-section { padding:11px; }
+  .q-route-fields,.q-route-new-egress { grid-template-columns:minmax(0,1fr); }
+  .q-route-rule-head { grid-template-columns:auto minmax(0,1fr); }
+  .q-route-order-actions { grid-column:1/-1; }
+  .q-route-presets button { flex:1 1 100%; justify-content:center; }
+  #q-route-check,#q-route-add-rule { width:100%; justify-content:center; }
+}
 
 /* Native disclosure preserves the user's choice while telemetry list rows refresh. */
 .q-t-details { border:1px solid var(--line); border-radius:12px; margin:10px 0; background:var(--panel-2); min-width:0; }

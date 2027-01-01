@@ -10,7 +10,7 @@
   <meta name="https-port" content="{{HTTPS_PORT}}">
   <meta name="panel-version" content="{{VERSION}}">
   <title>WDTT Control</title>
-  <link rel="stylesheet" href="{{BASE}}static/app.css?v={{VERSION}}-ui7m">
+  <link rel="stylesheet" href="{{BASE}}static/app.css?v={{VERSION}}-ui7r">
 </head>
 <body class="login-body">
   <div id="toast" class="toast" role="status" hidden></div>
@@ -113,7 +113,7 @@
           </details>
           <small>Только наблюдение. Не управляет маршрутами и не подтверждает здоровье туннеля qWDTT.</small>
         </section>
-        <div id="q-routing-plan-home"><article class="q-card q-context" id="q-routing-plan-card" hidden><div class="q-between"><h2>План отдельной маршрутизации</h2><span class="q-tag">Черновик</span></div><p>Проверка плана без изменения сервера.</p><button id="q-route-plan" type="button">Подготовить маршруты</button></article></div>
+        <div id="q-routing-plan-home"><article class="q-card q-context" id="q-routing-plan-card" hidden><div class="q-between"><h2>План отдельной маршрутизации</h2><span class="q-tag">Черновик</span></div><p>Визуальный редактор правил и приоритета. Только черновик, не реальные маршруты сервера.</p><button id="q-route-plan" type="button">Открыть редактор маршрутов</button></article></div>
       </section>
       <section id="q-network-page" hidden aria-label="Сеть">
         <article class="q-card q-context"><div class="q-between"><h2>Сеть и маршрутизация</h2><span class="q-tag">Attached</span></div><p>Панель подключена к native API qWDTT. Управление общим Xray, исходящими, WARP, DNS, GeoFiles и резервными путями через этот API недоступно. Для применения нужен отдельно подключённый и разрешённый контроллер.</p><p id="q-network-availability" role="status">Проверяем доступность черновика маршрутов…</p><a href="#diagnostics">Посмотреть наблюдаемые выходы и маршруты →</a></article>
@@ -501,6 +501,6 @@
   </dialog>
 
   </template>
-  <script src="{{BASE}}static/app.js?v={{VERSION}}-ui7m" defer></script>
+  <script src="{{BASE}}static/app.js?v={{VERSION}}-ui7r" defer></script>
 </body>
 </html>
