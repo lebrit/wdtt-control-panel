@@ -357,7 +357,7 @@ class AdminDatabaseTests(unittest.TestCase):
     def test_cascade_rules_status_not_derived_from_oneshot_unit(self):
         active=subprocess.CompletedProcess([],0,"","");inactive=subprocess.CompletedProcess([],1,"","")
         for rules,unit in ((True,False),(False,True)):
-            with mock.patch.object(admin,"SKIP_SYSTEMD",False),mock.patch.object(admin,"iptables_available",return_value=True),mock.patch.object(admin,"cascade_iptables",return_value=active if rules else inactive),mock.patch.object(admin,"run",side_effect=[active if unit else inactive,active]):
+            with mock.patch.object(admin,"SKIP_SYSTEMD",False),mock.patch.object(admin,"wdtt_source_network",return_value="10.66.0.0/16"),mock.patch.object(admin,"iptables_available",return_value=True),mock.patch.object(admin,"cascade_iptables",return_value=active if rules else inactive),mock.patch.object(admin,"run",side_effect=[active if unit else inactive,active]):
                 status=admin.cascade_status({})
             self.assertEqual(status["rules_active"],rules)
             self.assertEqual(status["unit_active"],unit)
